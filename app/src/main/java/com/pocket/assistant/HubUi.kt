@@ -83,6 +83,7 @@ fun HubSheet(vm: MainActivity) {
         Triple("🌐", "Translator") { vm.showHub = false; vm.translatorOpen = true },
         Triple("📚", "Study") { vm.studyFromPhoto() },
         Triple("💪", "Habits") { vm.showHub = false; vm.showHabits = true },
+        Triple("🏦", "Bank & UPI") { vm.showHub = false; vm.showBank = true },
         Triple("💳", "Bills") { vm.showHub = false; vm.showBills = true },
         Triple("🤝", "Lent & splits") { vm.showHub = false; vm.showPeople = true },
         Triple("🎯", "Goals") { vm.showHub = false; vm.showGoals = true },
@@ -276,10 +277,11 @@ fun ExpensesSheet(vm: MainActivity) {
         Text("Transactions", style = MaterialTheme.typography.labelLarge, color = cs.primary)
         if (items.isEmpty()) Text("No expenses this month.", color = cs.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
         items.forEach { e ->
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { vm.tagFor = e }.padding(vertical = 2.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text(e.optString("merchant"), style = MaterialTheme.typography.bodyLarge)
-                    Text("${e.optString("category")} · ${day.format(Date(e.optLong("date")))}", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                    Text((if (e.optString("key").isNotBlank() && !e.optBoolean("tagged")) "🏷 Tap to tag" else e.optString("category")) + " · ${day.format(Date(e.optLong("date")))}",
+                        style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                 }
                 Text(Data.money(e.optDouble("amount")), fontWeight = FontWeight.SemiBold)
                 IconButton(onClick = { vm.removeExpense(e.optLong("id")) }) { Icon(Icons.Default.Delete, "Delete", tint = cs.onSurfaceVariant) }

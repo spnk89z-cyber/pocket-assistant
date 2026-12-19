@@ -13,7 +13,7 @@ android {
         targetSdk = 34
         // GitHub passes its build number, so the app can tell when a newer build exists
         versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 8
-        versionName = "4.0.1"
+        versionName = "4.1"
     }
 
     // One permanent signing key (from GitHub secrets) so every update installs over the last one.

@@ -60,6 +60,7 @@ class Agent(
                     "\n" + languageRule() +
                     (if (Smart.on(ctx, Smart.AUTO_MEMORY)) "\nAUTO-MEMORY: when the user mentions a lasting personal fact or preference (family names, diet, city, job, routine, likes and dislikes), quietly add a remember action for it, unless it is already remembered. Never remember passwords, OTPs, card or bank numbers, or health details unless asked." else "") +
                     Money.context(ctx).takeIf { it.isNotBlank() }?.let { "\n" + it }.orEmpty() +
+                    Bank.summary(ctx).takeIf { it.isNotBlank() }?.let { "\n" + it }.orEmpty() +
                     Habits.context(ctx).takeIf { it.isNotBlank() }?.let { "\n" + it }.orEmpty() +
                     (Birthdays.upcoming(ctx, 7).takeIf { it.isNotEmpty() }?.let { "\nUpcoming birthdays/anniversaries from contacts:\n" + Birthdays.describe(it) } ?: "") +
                     "\n\n" + Store.context(ctx) +
@@ -133,6 +134,8 @@ class Agent(
             }
             "read_url" -> Web.page(a.optString("url"))
             "calc" -> Money.calc(a)
+            "bank_query" -> Bank.summary(ctx) + "\nUntagged:\n" + Bank.untagged(ctx).take(30).joinToString("\n") { "- ${it.optString("merchant")} (${it.optString("payee")}) ${Data.money(it.optDouble("amount"))}" } +
+                "\nYour tag rules: " + Bank.rules(ctx).let { r -> r.keys().asSequence().joinToString { k -> "$k → ${r.optJSONObject(k)?.optString("category")}" } }
             "money_query" -> Money.details(ctx)
             "habits_query" -> Habits.all(ctx).joinToString("\n") { h ->
                 "- ${h.optString("name")} (${h.optString("kind")}, target ${h.optInt("target", 1)}/day): streak ${Habits.streak(ctx, h)}, best ${Habits.longest(ctx, h)}, last 14 days " +
@@ -418,6 +421,10 @@ class Agent(
                 "🔥 ${h.optString("name")}: $n/${h.optInt("target", 1)} today · streak ${Habits.streak(ctx, h)}"
             } ?: "⚠ I couldn't find that habit."
             "habit_slip" -> Habits.find(ctx, a.optString("name"))?.let { h -> Habits.mark(ctx, h.optLong("id"), 1); "💙 Logged. A slip isn't a failure; your new streak starts tomorrow." } ?: "⚠ I couldn't find that habit."
+            "txn_tag" -> {
+                val n = Bank.addRule(ctx, a.optString("payee"), a.optString("category", "Other"), a.optString("label"))
+                "🏷 ${a.optString("payee")} → ${a.optString("category")}" + (if (n > 0) " · re-tagged $n transaction(s)" else "") + ". Future ones will be tagged too."
+            }
             "habit_remove" -> Habits.find(ctx, a.optString("name"))?.let { h -> Habits.remove(ctx, h.optLong("id")); "🗑 Removed habit: ${h.optString("name")}" } ?: "⚠ I couldn't find that habit."
             "cancel_reminder" -> {
                 val id = a.optInt("id")
@@ -577,6 +584,8 @@ MONEY & HABITS:
 - {"type":"goal_add","name":"Goa trip","target":30000,"deadline":"2027-03-01"} / {"type":"goal_save","name":"Goa trip","amount":2000}
 - {"type":"medicine_add","name":"Vitamin D","pills":30,"per_day":1,"refill_days":5} / {"type":"medicine_refill","name":"Vitamin D","pills":30}   (refill tracking only; never give dosing advice)
 - {"type":"habit_add","name":"Drink water","emoji":"💧","kind":"build","target":8,"days":[],"remind":["10:00","14:00","18:00"]}   (kind "build" or "quit"; days = Calendar weekdays 1=Sun..7=Sat, empty = every day; target = times per day)
+- {"type":"txn_tag","payee":"irani@okaxis","category":"Food","label":"Irani Cafe"}   (tag rule for bank/UPI transactions by UPI ID or merchant: re-tags past ones and auto-tags future ones)
+- Bank transactions come from pasted/shared bank SMS, statements and UPI screenshots (Hub → Bank & UPI). The app cannot read SMS by itself (Play Protect blocks that permission). Use bank_query for balances and untagged transactions.
 - {"type":"habit_done","name":"Drink water","count":1} / {"type":"habit_slip","name":"Smoking"} / {"type":"habit_remove","name":"..."}
 Be encouraging about habits, never guilt-tripping. For money questions give facts and options, not investment advice.
 
@@ -589,6 +598,7 @@ LOOKUPS (the app fetches the data and asks you again; write nothing before <<ACT
 - {"type":"calc","kind":"emi","principal":500000,"rate":9.5,"months":60}   (ALWAYS use calc for numbers: kinds emi, sip {monthly,rate,months}, gst {amount,rate,inclusive}, split {amount,people,tip}, currency {amount,from,to} with live rates)
 - {"type":"money_query"}   (bills, income, lent/borrowed, goals, medicines in detail)
 - {"type":"habits_query"}   (habit streaks and the last 14 days)
+- {"type":"bank_query"}   (bank balances, untagged transactions, tag rules)
 - web_lookup (see above)
 - {"type":"notes_search","query":"wifi password"}   (search the user's saved notes)
 - {"type":"calendar_query","from":"2026-12-22","to":"2026-12-28"}   (events beyond today and tomorrow)
@@ -612,8 +622,8 @@ Rules:
             "calendar_add", "calendar_move", "todo_add", "todo_done", "todo_remove", "expense_add", "set_budget",
             "note_add", "note_delete", "quiz", "suggest", "translator",
             "bill_add", "bill_paid", "bill_remove", "income_add", "iou_add", "iou_settle", "split", "goal_add", "goal_save",
-            "medicine_add", "medicine_refill", "habit_add", "habit_done", "habit_slip", "habit_remove")
+            "medicine_add", "medicine_refill", "habit_add", "habit_done", "habit_slip", "habit_remove", "txn_tag")
 
-        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query", "read_url", "calc", "money_query", "habits_query")
+        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query", "read_url", "calc", "money_query", "habits_query", "bank_query")
     }
 }

@@ -569,6 +569,7 @@ private fun AttachmentThumb(a: Attachment, size: Dp, onRemove: (() -> Unit)? = n
 // ---------------------------------------------------------------- Bottom area
 
 private val QUICK = listOf(
+    "🏦 Add to transactions" to "",
     "Summarise" to "Summarise this in a few short bullet points.",
     "Explain simply" to "Explain this to me simply, like I'm new to the topic.",
     "Draft a reply" to "Draft a short, polite reply I can send to this. Give just the reply text.",
@@ -830,6 +831,8 @@ private fun Sheets(vm: MainActivity) {
     FullSheet(vm.showCalc, { vm.showCalc = false }) { CalcSheet(vm) }
     FullSheet(vm.showBackup, { vm.showBackup = false }) { BackupSheet(vm) }
     FullSheet(vm.showVault, { vm.showVault = false }) { VaultSheet(vm) }
+    FullSheet(vm.showBank, { vm.showBank = false }) { BankSheet(vm) }
+    vm.tagFor?.let { e -> TagDialog(vm, e) }
     if (vm.showRecorder) ModalBottomSheet(onDismissRequest = { if (!vm.recording) vm.showRecorder = false }) { RecorderSheet(vm) }
     if (vm.scanPdf != null || vm.scanPages.isNotEmpty()) ScanResultDialog(vm)
 }

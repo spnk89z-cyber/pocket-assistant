@@ -97,6 +97,9 @@ class MainActivity : FragmentActivity() {
 
     // Phase 3
     var showVault by mutableStateOf(false)
+    var showBank by mutableStateOf(false)
+    var bankStatus by mutableStateOf("")
+    var tagFor by mutableStateOf<JSONObject?>(null)
     var showRecorder by mutableStateOf(false)
     var recording by mutableStateOf(false)
     var driving by mutableStateOf(false)
@@ -170,6 +173,7 @@ class MainActivity : FragmentActivity() {
             toast("PDF saved ✅")
         } catch (e: Exception) { toast("Couldn't save the PDF.") }
     }
+    private val pickStatement = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { importStatement(it) } }
     private val captureUri: Uri get() = Uri.parse("content://${CaptureProvider.AUTHORITY}/capture.jpg")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -257,11 +261,17 @@ class MainActivity : FragmentActivity() {
                 if (!prompt.isNullOrBlank()) ui.postDelayed({ send(prompt, prompt) }, 400) else focusTick++
             }
             Intent.ACTION_PROCESS_TEXT -> {
-                i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.takeIf { it.isNotBlank() }?.let { shared = it.take(20_000) }
+                val txt = i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
+                if (Bank.looksLikeBankSms(txt)) { i.action = null; importSmsText(txt); return }
+                txt.takeIf { it.isNotBlank() }?.let { shared = it.take(20_000) }
                 i.action = null
             }
             Intent.ACTION_SEND -> {
-                i.getStringExtra(Intent.EXTRA_TEXT)?.let { shared = it.take(20_000) }
+                val txt = i.getStringExtra(Intent.EXTRA_TEXT)
+                if (txt != null && Bank.looksLikeBankSms(txt) && i.getStringExtra(Intent.EXTRA_STREAM) == null) {
+                    i.action = null; importSmsText(txt); return
+                }
+                txt?.let { shared = it.take(20_000) }
                 @Suppress("DEPRECATION")
                 val stream: Uri? = i.getParcelableExtra(Intent.EXTRA_STREAM)
                 stream?.let { loadFiles(listOf(it)) }
@@ -292,7 +302,9 @@ class MainActivity : FragmentActivity() {
         send(text, text)
     }
 
-    fun quick(label: String, instruction: String) = sendWithAttachments(label, instruction)
+    fun quick(label: String, instruction: String) {
+        if (label.startsWith("🏦")) importPendingAsTransactions() else sendWithAttachments(label, instruction)
+    }
 
     private fun sendWithAttachments(display: String, instruction: String) {
         val files = pending.toList()
@@ -875,6 +887,84 @@ class MainActivity : FragmentActivity() {
         send("🎙 Summarise my $kind recording", prompt, listOf(a))
     }
 
+    // ---------- Bank & UPI transactions ----------
+
+    private fun showResult(r: Bank.Result) {
+        bankStatus = if (r.added == 0 && r.duplicates > 0) "Already had all ${r.duplicates} of these ✅"
+        else "Added ${r.added} transaction(s)" + (if (r.duplicates > 0) " · skipped ${r.duplicates} duplicate(s)" else "") +
+            (if (r.autoTagged > 0) " · ${r.autoTagged} tagged automatically" else "") + (if (r.needTag > 0) " · ${r.needTag} need a tag" else "")
+        toast(bankStatus)
+        dataTick++
+        showBank = true
+    }
+
+    /** Pasted or shared bank SMS: parsed on the phone first, with Gemini as a fallback for unusual formats. */
+    fun importSmsText(text: String) {
+        val parsed = Bank.splitMessages(text).mapNotNull { Bank.parseSms(it) }
+        if (parsed.isNotEmpty()) { showResult(Bank.import(this, parsed, "sms")); return }
+        if (text.isBlank()) return
+        bankStatus = "Reading the messages…"; showBank = true
+        thread {
+            val r = try {
+                Bank.import(applicationContext, Bank.extractWithAI(applicationContext,
+                    Attachment("text/plain", android.util.Base64.encodeToString(text.toByteArray(), android.util.Base64.NO_WRAP), "SMS")), "sms")
+            } catch (e: Exception) { null }
+            ui.post { if (r != null) showResult(r) else { bankStatus = "I couldn't find any transactions in that text."; toast(bankStatus) } }
+        }
+    }
+
+    fun pickStatementFile() { pickStatement.launch(arrayOf("application/pdf", "text/csv", "text/comma-separated-values", "text/plain", "image/*", "*/*")) }
+
+    private fun importStatement(uri: Uri) {
+        bankStatus = "Reading your statement… this can take a minute"; showBank = true
+        thread {
+            val r = try {
+                val type = contentResolver.getType(uri) ?: ""
+                val name = uri.lastPathSegment.orEmpty().lowercase()
+                if (type.contains("csv") || type.startsWith("text/") || name.endsWith(".csv") || name.endsWith(".txt")) {
+                    val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+                    val rows = Bank.parseCsv(text)
+                    when {
+                        rows.isNotEmpty() -> Bank.import(applicationContext, rows, "statement")
+                        Bank.looksLikeBankSms(text) -> Bank.import(applicationContext, Bank.splitMessages(text).mapNotNull { Bank.parseSms(it) }, "sms")
+                        else -> Bank.import(applicationContext, Bank.extractWithAI(applicationContext, Files.load(applicationContext, uri)), "statement")
+                    }
+                } else Bank.import(applicationContext, Bank.extractWithAI(applicationContext, Files.load(applicationContext, uri)), "statement")
+            } catch (e: Exception) { null }
+            ui.post {
+                if (r != null) showResult(r) else {
+                    bankStatus = "I couldn't read that file. If it's a password-protected PDF, download the statement as CSV or an unprotected PDF from net banking."
+                    toast("Couldn't read the statement")
+                }
+            }
+        }
+    }
+
+    /** Shared or attached UPI screenshots / receipts → transactions. */
+    fun importPendingAsTransactions() {
+        val files = pending.toList(); val text = shared
+        pending.clear(); shared = null
+        if (text != null) { importSmsText(text); if (files.isEmpty()) return }
+        if (files.isEmpty()) return
+        bankStatus = "Reading ${files.size} screenshot(s)…"; showBank = true
+        thread {
+            var total = Bank.Result(0, 0, 0, 0)
+            for (f in files) {
+                try {
+                    val r = Bank.import(applicationContext, Bank.extractWithAI(applicationContext, f), "screenshot")
+                    total = Bank.Result(total.added + r.added, total.duplicates + r.duplicates, total.autoTagged + r.autoTagged, total.needTag + r.needTag)
+                } catch (e: Exception) { }
+            }
+            ui.post { showResult(total) }
+        }
+    }
+
+    fun tagTransaction(e: JSONObject, category: String, label: String, remember: Boolean) {
+        val n = Bank.tag(this, e.optLong("id"), category, label, remember)
+        tagFor = null; dataTick++
+        if (remember && n > 1) toast("Tagged ${n} transactions to ${label.ifBlank { e.optString("merchant") }} ✅ Future ones will be tagged too")
+    }
+
     // ---------- Phase 3: screens and setup ----------
 
     fun openScreen(name: String) {
@@ -886,6 +976,7 @@ class MainActivity : FragmentActivity() {
             "calculators" -> showCalc = true; "vault" -> openVault(); "recorder" -> showRecorder = true
             "scanner" -> startScan(); "driving" -> startDriving(); "translator" -> translatorOpen = true
             "backup" -> showBackup = true; "settings" -> showSettings = true; "chats" -> showChats = true
+            "bank" -> showBank = true
         }
     }
 
