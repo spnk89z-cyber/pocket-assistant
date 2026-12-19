@@ -339,6 +339,28 @@ fun TodaySheet(vm: MainActivity) {
     val t = SimpleDateFormat("h:mm a", Locale.ENGLISH)
     Column(Modifier.padding(horizontal = 20.dp).verticalScroll(rememberScrollState())) {
         SheetTitle("📅 Next 7 days", "Say “am I free Friday evening?” or “move my 5 pm to tomorrow”")
+        val bdays = remember(tick) { Birthdays.upcoming(vm, 30) }
+        if (bdays.isNotEmpty()) {
+            Text("🎂 Birthdays and anniversaries", style = MaterialTheme.typography.labelLarge, color = cs.primary, modifier = Modifier.padding(bottom = 4.dp))
+            bdays.take(8).forEach { b ->
+                Surface(shape = RoundedCornerShape(16.dp), color = cs.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                    Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text((if (b.kind == "birthday") "🎂 " else "💍 ") + b.name, style = MaterialTheme.typography.bodyLarge)
+                            Text(when (b.daysAway) { 0 -> "Today"; 1 -> "Tomorrow"; else -> "In ${b.daysAway} days" } +
+                                (b.year?.takeIf { b.kind == "birthday" && it in 1900..b.nextYear }?.let { " · turns ${b.nextYear - it}" } ?: ""),
+                                style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                        }
+                        TextButton(onClick = {
+                            vm.showToday = false
+                            val q = "Write a warm, short ${b.kind} wish for ${b.name} that I can send on WhatsApp."
+                            vm.send("Write a ${b.kind} wish for ${b.name}", q)
+                        }) { Text("Wish") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
         if (!can) {
             Text("Allow calendar access so I can read and add events.", color = cs.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))

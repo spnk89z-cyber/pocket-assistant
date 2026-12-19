@@ -87,6 +87,22 @@ object Web {
         return sb.toString()
     }
 
+    /** Reads a web page as plain text (title + main text), for summaries. */
+    fun page(url: String): String = try {
+        val u = if (url.startsWith("http")) url else "https://$url"
+        val html = get(u)
+        val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)?.groupValues?.get(1)?.let { strip(it) } ?: ""
+        val body = html
+            .replace(Regex("<(script|style|noscript|svg|nav|footer|header|form)[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<br\\s*/?>|</p>|</h[1-6]>|</li>", RegexOption.IGNORE_CASE), "\n")
+            .let { strip(it) }
+            .replace(Regex("&nbsp;|&#160;"), " ")
+            .replace(Regex("[ \\t]+"), " ")
+            .replace(Regex("\\n\\s*\\n+"), "\n")
+            .trim()
+        "Page: $title ($u)\n\n" + body.take(14_000)
+    } catch (e: Exception) { "(Couldn't open $url: ${e.javaClass.simpleName}. It may need a login or block apps.)" }
+
     private fun code(c: Int) = when (c) {
         0 -> "clear sky"; 1, 2 -> "partly cloudy"; 3 -> "overcast"; 45, 48 -> "fog"
         in 51..57 -> "drizzle"; in 61..67 -> "rain"; in 71..77 -> "snow"; in 80..82 -> "rain showers"

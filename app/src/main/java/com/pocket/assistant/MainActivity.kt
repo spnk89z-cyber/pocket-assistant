@@ -96,6 +96,10 @@ class MainActivity : FragmentActivity() {
     var trListening by mutableStateOf<Int?>(null)
     var trBusy by mutableStateOf(false)
     val trLines = mutableStateListOf<TrLine>()
+
+    // Phase 1
+    var update by mutableStateOf<Updates.Info?>(null)
+    var updateDismissed by mutableStateOf(false)
     private var backgroundAt = 0L
 
     private val ui = Handler(Looper.getMainLooper())
@@ -143,6 +147,8 @@ class MainActivity : FragmentActivity() {
 
         setContent { PocketApp(this) }
         refreshLocation()
+        Alerts.schedule(this)
+        checkUpdates(false)
 
         if (Prefs.apiKey(this).isBlank()) showSettings = true
         if (!Store.askedPermissions(this)) { Store.setAskedPermissions(this); requestBasicPermissions() }
@@ -183,7 +189,15 @@ class MainActivity : FragmentActivity() {
         if (i == null) return
         when (i.action) {
             ACTION_VOICE -> { i.action = null; ui.postDelayed({ startVoice() }, 300) }
-            ACTION_ASK -> { i.action = null; focusTick++ }
+            ACTION_ASK -> {
+                val prompt = i.getStringExtra("prompt")
+                i.action = null; i.removeExtra("prompt")
+                if (!prompt.isNullOrBlank()) ui.postDelayed({ send(prompt, prompt) }, 400) else focusTick++
+            }
+            Intent.ACTION_PROCESS_TEXT -> {
+                i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.takeIf { it.isNotBlank() }?.let { shared = it.take(20_000) }
+                i.action = null
+            }
             Intent.ACTION_SEND -> {
                 i.getStringExtra(Intent.EXTRA_TEXT)?.let { shared = it.take(20_000) }
                 @Suppress("DEPRECATION")
@@ -618,6 +632,29 @@ class MainActivity : FragmentActivity() {
                 messages.add(m)
             }
         } catch (e: Exception) { }
+    }
+
+    // ---------- Phase 1: updates and smart switches ----------
+
+    fun checkUpdates(force: Boolean) {
+        if (!force && !Smart.on(this, Smart.UPDATES)) return
+        thread {
+            val info = Updates.check(applicationContext, force)
+            ui.post {
+                update = info
+                if (force) toast(if (info == null) "You're on the latest version ✅" else "Build ${info.build} is available")
+            }
+        }
+    }
+
+    fun installUpdate() {
+        update?.let { openUrl(it.url) }
+        toast("Downloading… open the file when it finishes to update")
+    }
+
+    fun setSmart(key: String, on: Boolean) {
+        Smart.set(this, key, on); dataTick++
+        if (key == Smart.UPDATES && on) checkUpdates(true)
     }
 
     // ---------- Lock ----------

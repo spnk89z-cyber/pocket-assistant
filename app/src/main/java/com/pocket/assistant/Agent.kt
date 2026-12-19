@@ -56,6 +56,8 @@ class Agent(
                     "\nContacts access: " + (if (hasContacts()) "granted" else "not granted") +
                     "\nCalendar access: " + (if (Cal.canRead(ctx)) "granted" else "not granted (ask the user to allow it in Settings if needed)") +
                     "\n" + languageRule() +
+                    (if (Smart.on(ctx, Smart.AUTO_MEMORY)) "\nAUTO-MEMORY: when the user mentions a lasting personal fact or preference (family names, diet, city, job, routine, likes and dislikes), quietly add a remember action for it, unless it is already remembered. Never remember passwords, OTPs, card or bank numbers, or health details unless asked." else "") +
+                    (Birthdays.upcoming(ctx, 7).takeIf { it.isNotEmpty() }?.let { "\nUpcoming birthdays/anniversaries from contacts:\n" + Birthdays.describe(it) } ?: "") +
                     "\n\n" + Store.context(ctx) +
                     "\n\n" + Data.context(ctx) +
                     (if (Cal.canRead(ctx)) "\n\nToday's and tomorrow's calendar:\n" + Cal.describe(Cal.events(ctx, Cal.dayRange(0, 2).first, Cal.dayRange(0, 2).second).take(15)) else "")
@@ -69,7 +71,11 @@ class Agent(
                 val lookups = parts.second.filter { it.optString("type") in LOOKUPS }.take(4)
                 if (lookups.isNotEmpty()) {
                     onText("")
-                    onStatus(if (lookups.any { it.optString("type") == "web_lookup" }) "Looking it up live…" else "Checking your data…")
+                    onStatus(when {
+                        lookups.any { it.optString("type") == "read_url" } -> "Reading the page…"
+                        lookups.any { it.optString("type") == "web_lookup" } -> "Looking it up live…"
+                        else -> "Checking your data…"
+                    })
                     val results = lookups.joinToString("\n\n") { lookup(it) }
                     if (stopped) return@thread
                     contents.put(Gemini.turn("model", raw))
@@ -121,6 +127,7 @@ class Agent(
                     "Calendar events:\n" + Cal.describe(Cal.events(ctx, from, to))
                 }
             }
+            "read_url" -> Web.page(a.optString("url"))
             "expenses_query" -> {
                 val m = Regex("(\\d{4})-(\\d{1,2})").find(a.optString("month"))
                 val now = java.util.Calendar.getInstance()
@@ -483,6 +490,7 @@ LOOKUPS (the app fetches the data and asks you again; write nothing before <<ACT
 - {"type":"notes_search","query":"wifi password"}   (search the user's saved notes)
 - {"type":"calendar_query","from":"2026-12-22","to":"2026-12-28"}   (events beyond today and tomorrow)
 - {"type":"expenses_query","month":"2026-12"}   (detailed spending for a month)
+- {"type":"read_url","url":"https://..."}   (reads a web page or article; ALWAYS use it when the user sends or shares a link and wants it summarised, explained or checked)
 
 Rules:
 - The user can attach photos, screenshots and PDFs, or share them from other apps. Read them carefully (bills, notes, chats, menus, documents) and answer about them.
@@ -501,6 +509,6 @@ Rules:
             "calendar_add", "calendar_move", "todo_add", "todo_done", "todo_remove", "expense_add", "set_budget",
             "note_add", "note_delete", "quiz", "suggest", "translator")
 
-        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query")
+        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query", "read_url")
     }
 }

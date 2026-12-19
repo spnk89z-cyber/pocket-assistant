@@ -11,8 +11,9 @@ android {
         applicationId = "com.pocket.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "3.0"
+        // GitHub passes its build number, so the app can tell when a newer build exists
+        versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 8
+        versionName = "3.1"
     }
 
     buildTypes {
@@ -23,6 +24,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"   // matches Kotlin 1.9.24

@@ -86,9 +86,12 @@ object Gemini {
             for (attempt in 0..1) {
                 val think = if (attempt == 0) thinkLevel(ctx, model) else null
                 try {
-                    return block(key, model, think)
+                    val out = block(key, model, think)
+                    Usage.record(ctx, model)
+                    return out
                 } catch (e: GeminiHttpError) {
                     last = e
+                    if (e.code == 429) Usage.limitHit(ctx)
                     if (e.code == 400 && think != null && e.raw.contains("think", ignoreCase = true)) {
                         noThinking.add(model)      // retry this model without the thinking setting
                         continue

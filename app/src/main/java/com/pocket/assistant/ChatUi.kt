@@ -191,6 +191,9 @@ fun PocketApp(vm: MainActivity) {
                 AuroraBackground()
                 Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
                     TopBar(vm)
+                    AnimatedVisibility(visible = vm.update != null && !vm.updateDismissed, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+                        UpdateBanner(vm)
+                    }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         if (vm.messages.isEmpty()) EmptyState(vm) else ChatList(vm)
                     }
@@ -203,6 +206,21 @@ fun PocketApp(vm: MainActivity) {
                 vm.quiz?.let { q -> QuizOverlay(vm, q) }
             }
             Sheets(vm)
+        }
+    }
+}
+
+@Composable
+private fun UpdateBanner(vm: MainActivity) {
+    val cs = MaterialTheme.colorScheme
+    Surface(color = cs.primaryContainer, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("✨ A new version is ready", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = cs.onPrimaryContainer)
+                Text("Build ${vm.update?.build ?: ""} · tap Update, then open the file", style = MaterialTheme.typography.labelMedium, color = cs.onPrimaryContainer)
+            }
+            Button(onClick = { vm.installUpdate() }, shape = RoundedCornerShape(14.dp)) { Text("Update") }
+            IconButton(onClick = { vm.updateDismissed = true }) { Icon(Icons.Default.Close, "Dismiss", tint = cs.onPrimaryContainer) }
         }
     }
 }
@@ -929,6 +947,44 @@ private fun SettingsSheet(vm: MainActivity) {
                 (listOf(Prefs.DEFAULT_MODEL) + models).forEach { name ->
                     FilterChip(selected = model == name, onClick = { model = name }, label = { Text(name, style = MaterialTheme.typography.labelMedium) })
                 }
+            }
+        }
+
+        SectionLabel("Smart features")
+        val tick = vm.dataTick
+        listOf(
+            Triple(Smart.EVENT_ALERTS, "📅 Event alerts", "A heads-up 15 minutes before calendar events"),
+            Triple(Smart.BIRTHDAYS, "🎂 Birthday reminders", "From your contacts, with a wish ready to send"),
+            Triple(Smart.AUTO_MEMORY, "🧠 Auto-memory", "Remembers lasting facts you mention in chat"),
+            Triple(Smart.UPDATES, "✨ Update alerts", "Tells you when a new version is ready")
+        ).forEach { (k, title, sub) ->
+            val on = remember(tick, k) { Smart.on(vm, k) }
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(title)
+                    Text(sub, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                Switch(checked = on, onCheckedChange = { vm.setSmart(k, it) })
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f))
+            TextButton(onClick = { vm.checkUpdates(true) }) { Text("Check for updates") }
+        }
+
+        SectionLabel("Usage today")
+        val used = remember(tick) { Usage.todayCount(vm) }
+        val byModel = remember(tick) { Usage.todayByModel(vm) }
+        val limitAt = remember(tick) { Usage.limitToday(vm) }
+        Surface(shape = RoundedCornerShape(18.dp), color = cs.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp)) {
+                Text("$used requests", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                byModel.forEach { (m, n) -> Text("$m · $n", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant) }
+                if (limitAt != null) Text("⚠ Free limit reached at " + java.text.SimpleDateFormat("h:mm a", java.util.Locale.ENGLISH).format(java.util.Date(limitAt)) + ". I switch models automatically; daily limits reset at 1:30 pm IST.",
+                    style = MaterialTheme.typography.bodySmall, color = cs.error)
+                Text("Google's free tier allows a few requests per minute and a daily cap per model. One question can use 1–2 requests; live lookups use 2.",
+                    style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                Text("All-time: ${Usage.total(vm)}", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
             }
         }
 
