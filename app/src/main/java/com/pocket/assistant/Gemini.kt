@@ -39,7 +39,7 @@ object Gemini {
     fun turn(role: String, text: String): JSONObject =
         JSONObject().put("role", role).put("parts", JSONArray().put(JSONObject().put("text", text)))
 
-    fun generate(ctx: Context, system: String, contents: JSONArray, wantJson: Boolean): String {
+    fun generate(ctx: Context, system: String, contents: JSONArray, wantJson: Boolean, timeoutMs: Int = 120_000): String {
         val key = Prefs.apiKey(ctx)
         if (key.isBlank()) throw IOException("Add your free Gemini key first: tap Settings.")
         val model = Prefs.model(ctx)
@@ -48,8 +48,8 @@ object Gemini {
         val conn = url.openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = 30_000
-            conn.readTimeout = 120_000
+            conn.connectTimeout = minOf(30_000, timeoutMs)
+            conn.readTimeout = timeoutMs
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("x-goog-api-key", key)

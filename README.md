@@ -14,6 +14,14 @@ It does **not** use Accessibility. That means it can't read the screen or tap in
 
 Open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
 
+## New in this version
+
+- 🎤 **Voice:** tap the mic to talk, and tap 🔇 to have replies read aloud.
+- 👥 **Contacts:** "WhatsApp Mom I'm late" finds Mom's number. It asks for contacts permission once.
+- 🔔 **Reminders:** "Remind me at 6 pm to pay rent" shows a notification at that time.
+- 🧠 **Memory:** "Remember my sister is Priya". Tap 🧠 to see or clear what it remembers.
+- ☀ **Daily briefing:** "Send me a daily briefing at 7:30" gives you a morning notification with your plan.
+
 ## Using it
 
 - Chat normally, or ask it to do something: "Wake me at 6:30", "25 minute timer", "WhatsApp 9198XXXXXXXX that I'm running late", "Add dentist tomorrow 5pm to my calendar", "Directions to Phoenix Mall".

@@ -1,12 +1,19 @@
 package com.pocket.assistant
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -20,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 class MainActivity : Activity() {
 
@@ -28,6 +36,9 @@ class MainActivity : Activity() {
     private lateinit var input: EditText
     private lateinit var sendBtn: Button
     private lateinit var agentRow: LinearLayout
+    private lateinit var speakBtn: Button
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
 
     private val chat = ArrayList<Pair<String, String>>()   // (who, text)
     private var running: Agent? = null
@@ -55,8 +66,17 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 18f
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        top.addView(smallButton("Settings") { showSettings() })
-        top.addView(smallButton("Clear") { chat.clear(); messages.removeAllViews() })
+        speakBtn = smallButton(if (Store.speak(this)) "🔊" else "🔇") {
+            val on = !Store.speak(this)
+            Store.setSpeak(this, on)
+            speakBtn.text = if (on) "🔊" else "🔇"
+            if (!on) tts?.stop()
+            addBubble("assistant", if (on) "I'll read my replies aloud." else "Voice replies off.", remember = false)
+        }
+        top.addView(speakBtn)
+        top.addView(smallButton("🧠") { showMemory() })
+        top.addView(smallButton("⚙") { showSettings() })
+        top.addView(smallButton("🗑") { chat.clear(); messages.removeAllViews(); tts?.stop() })
         root.addView(top)
 
         // Agents row
@@ -89,6 +109,10 @@ class MainActivity : Activity() {
             maxLines = 4
         }
         bottom.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        bottom.addView(Button(this).apply {
+            text = "🎤"
+            setOnClickListener { listen() }
+        })
         sendBtn = Button(this).apply {
             text = "Send"
             setOnClickListener { onSend() }
@@ -98,8 +122,96 @@ class MainActivity : Activity() {
 
         setContentView(root)
         refreshAgents()
-        addBubble("assistant", remember = false, text = "Hi! I'm your Pocket Assistant.\n\n• Ask me anything, or ask me to plan, write or explain.\n• I can set alarms and timers, open apps, links and maps, and get messages, emails, calls and calendar events ready for you.\n• Tap a saved agent above to run it, or \"+ Agent\" to make your own (long-press one to edit it).\n\nFor messages, calls and events, I fill everything in and you tap the final send, call or save button.")
+        addBubble("assistant", remember = false, text = "Hi! I'm your Pocket Assistant.\n\n• Type or tap 🎤 to talk. Tap 🔇 to hear my replies.\n• \"Remind me at 6 pm to pay rent\", \"WhatsApp Mom I'm running late\", \"Wake me at 6:30\".\n• Tell me things to remember (🧠 shows them), and say \"Send me a daily briefing at 7:30\".\n• Tap a saved agent above, or \"+ Agent\" to make your own (long-press to edit).\n\nFor messages, calls and events, I fill everything in and you tap the final send, call or save button.")
+
+        Notify.ensureChannel(this)
+        Scheduler.restoreAll(this)
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.setLanguage(Locale("en", "IN"))
+                ttsReady = true
+            }
+        }
         if (Prefs.apiKey(this).isBlank()) showSettings()
+        if (!Store.askedPermissions(this)) { Store.setAskedPermissions(this); askPermissions() }
+    }
+
+    override fun onDestroy() {
+        tts?.shutdown()
+        super.onDestroy()
+    }
+
+    // ---------- Permissions ----------
+
+    private fun askPermissions() {
+        val wanted = mutableListOf(Manifest.permission.READ_CONTACTS)
+        if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            addBubble("assistant", "✅ Contacts and notifications are already allowed.", remember = false)
+            return
+        }
+        if (missing.any { !shouldShowRequestPermissionRationale(it) } && Store.askedPermissions(this) && wantsSettingsFallback) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            return
+        }
+        wantsSettingsFallback = true
+        requestPermissions(missing.toTypedArray(), REQ_PERMS)
+    }
+    private var wantsSettingsFallback = false
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_PERMS) return
+        val denied = permissions.filterIndexed { i, _ -> grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED }
+        if (denied.isNotEmpty()) addBubble("assistant",
+            "Some permissions weren't allowed. Without contacts I need phone numbers; without notifications, reminders and briefings can't show. You can allow them any time in ⚙ Settings.",
+            remember = false)
+    }
+
+    // ---------- Voice ----------
+
+    private fun listen() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Pocket Assistant")
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, REQ_VOICE)
+        } catch (e: ActivityNotFoundException) {
+            addBubble("assistant", "⚠ Voice typing isn't available on this phone. Install or update the Google app to use 🎤.", remember = false)
+        }
+    }
+
+    @Deprecated("Uses the classic activity result API to stay dependency-free")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
+            val heard = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+            if (!heard.isNullOrEmpty()) startTask(heard, heard)
+        }
+    }
+
+    private fun speakOut(text: String) {
+        if (!Store.speak(this) || !ttsReady) return
+        val clean = text.replace(Regex("[^\\p{L}\\p{N}\\p{P}\\s]"), "").trim()
+        if (clean.isNotEmpty()) tts?.speak(clean, TextToSpeech.QUEUE_ADD, null, "msg" + System.nanoTime())
+    }
+
+    // ---------- Memory ----------
+
+    private fun showMemory() {
+        val mem = Store.memory(this)
+        val text = if (mem.length() == 0) "Nothing saved yet.\n\nTell me things like \"Remember my sister's name is Priya\" or \"Remember I work 10 to 7\"."
+        else (0 until mem.length()).joinToString("\n") { "• " + mem.optString(it) }
+        AlertDialog.Builder(this)
+            .setTitle("What I remember")
+            .setMessage(text + "\n\nThis stays on your phone and is sent to Gemini with each message so I can use it.")
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Forget all") { _, _ -> Store.clearMemory(this); addBubble("assistant", "🧹 I've forgotten everything you told me.", remember = false) }
+            .show()
     }
 
     private fun smallButton(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -164,6 +276,7 @@ class MainActivity : Activity() {
             topMargin = dp(6)
         }
         tv.maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
+        if (!isUser && remember && text != "…thinking" && text != "Stopping…") speakOut(text)
         messages.addView(tv, lp)
         scroller.post { scroller.fullScroll(View.FOCUS_DOWN) }
     }
@@ -233,6 +346,11 @@ class MainActivity : Activity() {
         box.addView(key)
         box.addView(TextView(this).apply { text = "Model (change only if you get a 'model not found' error):"; setPadding(0, dp(10), 0, 0) })
         box.addView(model)
+        box.addView(Button(this).apply {
+            text = "Allow permissions (contacts, notifications)"
+            isAllCaps = false
+            setOnClickListener { askPermissions() }
+        })
         AlertDialog.Builder(this)
             .setTitle("Settings")
             .setView(box)
@@ -242,5 +360,10 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    companion object {
+        const val REQ_VOICE = 1
+        const val REQ_PERMS = 2
     }
 }

@@ -1,10 +1,13 @@
 package com.pocket.assistant
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.ContactsContract
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -42,7 +45,9 @@ class Agent(
 
                 val system = SYSTEM +
                     "\n\nNow: " + SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date()) +
-                    "\nInstalled apps: " + installedApps().take(2500)
+                    "\nInstalled apps: " + installedApps().take(2500) +
+                    "\nContacts access: " + (if (hasContacts()) "granted" else "not granted") +
+                    "\n\n" + Store.context(ctx)
 
                 val raw = Gemini.generate(ctx, system, contents, true)
                 if (stopped) { say("Stopped."); return@thread }
@@ -55,7 +60,7 @@ class Agent(
                 var openedScreen = false
                 for (i in 0 until actions.length()) {
                     val a = actions.optJSONObject(i) ?: continue
-                    val opensScreen = a.optString("type") !in setOf("set_alarm", "set_timer")
+                    val opensScreen = a.optString("type") !in NO_SCREEN
                     if (opensScreen && openedScreen) {
                         say("(I can open one app at a time. Ask me again for the next step.)")
                         break
@@ -116,16 +121,20 @@ class Agent(
                 "🗺 Opening maps"
             }
             "dial" -> {
-                start(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(a.optString("number")))))
-                "📞 Number ready in the dialer. Tap call when you're ready."
+                val (number, who) = resolve(a) ?: return contactProblem(a)
+                start(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number))))
+                "📞 $who's number is ready in the dialer. Tap call when you're ready."
             }
             "sms" -> {
-                start(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(a.optString("number"))))
+                val (number, who) = resolve(a) ?: return contactProblem(a)
+                start(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(number)))
                     .putExtra("sms_body", a.optString("text")))
-                "💬 Message ready. Check it and tap send yourself."
+                "💬 Message to $who is ready. Check it and tap send yourself."
             }
             "whatsapp" -> {
-                val number = a.optString("number").filter { it.isDigit() }
+                val resolved = if (a.optString("contact").isNotBlank() || a.optString("number").isNotBlank()) resolve(a) else null
+                if (a.optString("contact").isNotBlank() && resolved == null) return contactProblem(a)
+                val number = waNumber(resolved?.first ?: "")
                 val text = a.optString("text")
                 if (number.isNotEmpty()) {
                     start(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$number?text=" + Uri.encode(text))))
@@ -153,6 +162,34 @@ class Agent(
                 start(i)
                 "📅 Event ready in your calendar. Tap save to keep it."
             }
+            "reminder" -> {
+                val at = parseTime(a.optString("at")) ?: return "⚠ I need a date and time for that reminder."
+                if (at <= System.currentTimeMillis()) return "⚠ That time has already passed. Give me a later time."
+                val text = a.optString("text", "Reminder")
+                val id = Store.addReminder(ctx, at, text)
+                Scheduler.scheduleReminder(ctx, id, at, text)
+                "🔔 I'll remind you " + SimpleDateFormat("EEE d MMM 'at' h:mm a", Locale.ENGLISH).format(Date(at)) + ": $text"
+            }
+            "cancel_reminder" -> {
+                val id = a.optInt("id")
+                Scheduler.cancelReminder(ctx, id)
+                if (Store.removeReminder(ctx, id)) "🗑 Reminder cancelled." else "⚠ I couldn't find that reminder."
+            }
+            "remember" -> {
+                Store.addMemory(ctx, a.optString("fact"))
+                "🧠 Noted: ${a.optString("fact")}"
+            }
+            "forget" -> {
+                val n = Store.forget(ctx, a.optString("text"))
+                if (n > 0) "🧹 Forgotten ($n item${if (n > 1) "s" else ""})." else "⚠ I didn't have anything like that saved."
+            }
+            "daily_briefing" -> {
+                val on = a.optBoolean("on", true)
+                Store.setBriefing(ctx, on, a.optInt("hour", Store.briefingHour(ctx)), a.optInt("minute", Store.briefingMinute(ctx)))
+                Scheduler.scheduleBriefing(ctx)
+                if (on) "☀ Daily briefing on, every day at %d:%02d.".format(Store.briefingHour(ctx), Store.briefingMinute(ctx))
+                else "Daily briefing turned off."
+            }
             "share" -> {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, a.optString("text"))
                 start(Intent.createChooser(send, "Share with"))
@@ -162,6 +199,40 @@ class Agent(
         }
     } catch (e: Exception) {
         "⚠ That didn't work on this phone (${e.javaClass.simpleName})."
+    }
+
+    private fun hasContacts() =
+        ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+    /** Returns (number, display name) from an explicit number or by looking the contact up. */
+    private fun resolve(a: JSONObject): Pair<String, String>? {
+        val number = a.optString("number").trim()
+        if (number.isNotEmpty()) return number to a.optString("contact").ifBlank { number }
+        val name = a.optString("contact").trim()
+        if (name.isEmpty() || !hasContacts()) return null
+        val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(name))
+        val cols = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+        ctx.contentResolver.query(uri, cols, null, null, null)?.use { c ->
+            if (c.moveToFirst()) return (c.getString(0) ?: return null) to (c.getString(1) ?: name)
+        }
+        return null
+    }
+
+    private fun contactProblem(a: JSONObject): String {
+        val name = a.optString("contact")
+        return when {
+            name.isBlank() -> "⚠ Who should I contact? Give me a name or number."
+            !hasContacts() -> "⚠ I need permission to read contacts to find $name. Open ⚙ Settings and tap \"Allow permissions\", or give me the number."
+            else -> "⚠ I couldn't find \"$name\" in your contacts. Try the name as it's saved, or give me the number."
+        }
+    }
+
+    /** WhatsApp links need the country code; assume India (+91) for 10-digit numbers. */
+    private fun waNumber(raw: String): String {
+        var d = raw.filter { it.isDigit() }
+        if (d.length == 11 && d.startsWith("0")) d = d.drop(1)
+        if (d.length == 10) d = "91$d"
+        return d
     }
 
     private fun start(i: Intent) {
@@ -223,18 +294,26 @@ Actions you can use (only when the user wants something done):
 - {"type":"open_url","url":"https://..."}
 - {"type":"web_search","query":"..."}
 - {"type":"maps","place":"...","navigate":false}
-- {"type":"dial","number":"+91..."}          (opens dialer; user taps call)
-- {"type":"sms","number":"+91...","text":"..."}       (opens composer; user taps send)
-- {"type":"whatsapp","number":"91XXXXXXXXXX","text":"..."}   (number optional; user picks chat and taps send)
+- {"type":"dial","contact":"Mom"}  or  {"type":"dial","number":"+91..."}   (opens dialer; user taps call)
+- {"type":"sms","contact":"Mom","text":"..."}   (or "number"; opens composer; user taps send)
+- {"type":"whatsapp","contact":"Mom","text":"..."}   (or "number"; with neither, user picks the chat; user taps send)
 - {"type":"email","to":"...","subject":"...","body":"..."}   (user taps send)
 - {"type":"calendar_event","title":"...","start":"2026-12-20T15:00","end":"2026-12-20T16:00","location":"","notes":""}  (user taps save)
 - {"type":"share","text":"..."}
+- {"type":"reminder","at":"2026-12-20T18:00","text":"Pay rent"}   (notification from this app at that time)
+- {"type":"cancel_reminder","id":1234}
+- {"type":"remember","fact":"My sister's name is Priya"}   (saved on the phone; use when the user shares lasting facts or asks you to remember)
+- {"type":"forget","text":"sister"}
+- {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day)
 
 Rules:
 - You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. If asked, say so plainly and offer what you can do instead.
 - Only one action that opens an app per reply (alarms and timers can be several).
 - If a needed detail is missing (a phone number, a time), ask in "message" with no actions.
 - Never ask for or handle passwords, OTPs, PINs or card numbers.
-- Do not invent phone numbers or email addresses."""
+- Do not invent phone numbers or email addresses. Use "contact" with the person's name when the user names someone.
+- Use the remembered facts naturally. Times are in the user's local time; use the "Now" time to work out dates like "tomorrow"."""
+
+        val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing")
     }
 }
