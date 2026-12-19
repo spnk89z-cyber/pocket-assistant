@@ -14,6 +14,22 @@ It does **not** use Accessibility. That means it can't read the screen or tap in
 
 Open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
 
+## Version 3: your personal organiser
+
+- 🎩 **Personality:** name your assistant, and pick Friendly, Butler (witty and proactive), Concise or Fun. Choose how it addresses you and its voice (Indian, British, American or Hindi).
+- 📅 **Calendar:** "What's my day?", "Am I free Friday?", "Move my 5 pm to tomorrow". It also warns about clashes.
+- 📋 **Lists:** to-do, shopping and custom lists with checkboxes and due dates.
+- 🔁 **Repeating reminders** (daily, weekdays, weekly, monthly) with Snooze/Done on the notification.
+- 💸 **Expenses:** say what you spent or scan a bill. Monthly totals, categories and budget alerts.
+- 🗒 **Notes:** saved by voice, typing or photo, and searched by asking. It offers reminders before documents expire.
+- 🇮🇳 **Hindi and Hinglish,** plus a live two-way voice translator in 18 languages.
+- 📚 **Study:** turns a photo of your notes into flashcards and quizzes.
+- 🔒 **App lock** with your fingerprint or screen lock. Light, dark or system theme.
+- 🕘 **Chat history**, edit and resend, and suggested follow-up questions.
+- ☀ **Morning briefing** with weather, calendar, lists, reminders, spending and news.
+- 📍 **Local weather** and "near me", using your approximate location.
+- 🔋 Battery- and connection-aware replies.
+
 ## Look and feel
 
 A custom icon, a gradient header, automatic dark mode, formatted replies with clickable links, an animated typing indicator, and chat history that's saved between sessions. Long-press any reply to copy, share or hear it. There's also a home-screen widget (long-press your home screen → Widgets → Pocket Assistant).
