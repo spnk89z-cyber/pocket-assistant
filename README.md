@@ -14,7 +14,15 @@ It does **not** use Accessibility. That means it can't read the screen or tap in
 
 Open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
 
-## New in this version
+## AI features
+
+- 📎 **Photos and documents:** take or pick a photo, screenshot or PDF and ask about it, like bills, notes, homework or menus.
+- 📤 **Share from any app:** tap Share → Pocket Assistant in WhatsApp, Chrome, Gallery and other apps, then Summarise, Draft a reply, Translate and more.
+- 🌐 **Live answers:** news, scores and events from Google News, weather from Open-Meteo and facts from Wikipedia, with sources. All free, no extra keys.
+- 🗣 **Hands-free voice chat:** a spoken back-and-forth conversation. Add the "Pocket voice" tile to quick settings to start it in one tap.
+- 🔄 **Always up to date:** uses `gemini-flash-latest`, finds Google's newest free models by itself, and switches models when one runs out of free requests.
+
+## Also included
 
 - 🎤 **Voice:** tap the mic to talk, and tap 🔇 to have replies read aloud.
 - 👥 **Contacts:** "WhatsApp Mom I'm late" finds Mom's number. It asks for contacts permission once.

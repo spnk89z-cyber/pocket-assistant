@@ -28,7 +28,7 @@ class Agent(
     @Volatile var stopped = false
 
     /** history: earlier (who, text) pairs, oldest first, not including [task]. */
-    fun run(task: String, history: List<Pair<String, String>>) {
+    fun run(task: String, history: List<Pair<String, String>>, files: List<Attachment> = emptyList()) {
         thread(name = "agent") {
             try {
                 // Merge back-to-back messages from the same side; Gemini expects user/model turns.
@@ -41,7 +41,10 @@ class Agent(
                 }
                 while (turns.isNotEmpty() && turns.first().first != "user") turns.removeAt(0)
                 val contents = JSONArray()
-                for ((role, text) in turns) contents.put(Gemini.turn(role, text))
+                for ((k, t) in turns.withIndex()) {
+                    // Attach photos / PDFs only to the newest message
+                    contents.put(Gemini.turn(t.first, t.second, if (k == turns.size - 1) files else emptyList()))
+                }
 
                 val system = SYSTEM +
                     "\n\nNow: " + SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date()) +
@@ -49,14 +52,32 @@ class Agent(
                     "\nContacts access: " + (if (hasContacts()) "granted" else "not granted") +
                     "\n\n" + Store.context(ctx)
 
-                val raw = Gemini.generate(ctx, system, contents, true)
+                var reply = parse(Gemini.generate(ctx, system, contents, true))
                 if (stopped) { say("Stopped."); return@thread }
 
-                val reply = parse(raw)
+                // Live information: fetch it, then ask Gemini again with the results.
+                val lookups = (0 until (reply.optJSONArray("actions")?.length() ?: 0))
+                    .mapNotNull { reply.optJSONArray("actions")?.optJSONObject(it) }
+                    .filter { it.optString("type") == "web_lookup" }
+                    .take(3)
+                if (lookups.isNotEmpty()) {
+                    say("🌐 Looking that up…")
+                    val results = lookups.joinToString("\n\n") { Web.lookup(it.optString("kind", "news"), it.optString("query")) }
+                    contents.put(Gemini.turn("model", reply.toString()))
+                    contents.put(Gemini.turn("user",
+                        "LIVE RESULTS (fetched just now):\n$results\n\nNow answer my request using these results. " +
+                        "Mention the sources (site names, and links for the most important ones). Do not use web_lookup again."))
+                    reply = parse(Gemini.generate(ctx, system, contents, true))
+                    if (stopped) { say("Stopped."); return@thread }
+                }
+
                 val message = reply.optString("message").trim()
                 if (message.isNotEmpty()) say(message)
 
-                val actions = reply.optJSONArray("actions") ?: JSONArray()
+                val actions = JSONArray()
+                reply.optJSONArray("actions")?.let { all ->
+                    for (i in 0 until all.length()) all.optJSONObject(i)?.let { if (it.optString("type") != "web_lookup") actions.put(it) }
+                }
                 var openedScreen = false
                 for (i in 0 until actions.length()) {
                     val a = actions.optJSONObject(i) ?: continue
@@ -294,7 +315,8 @@ Actions you can use (only when the user wants something done):
 - {"type":"set_timer","seconds":1500,"label":"Focus"}        (set directly)
 - {"type":"open_app","name":"YouTube"}
 - {"type":"open_url","url":"https://..."}
-- {"type":"web_search","query":"..."}
+- {"type":"web_lookup","kind":"news","query":"India cricket score"}   (fetches LIVE info for you to read: kind "news" = Google News headlines (also scores, prices in the news, events), "weather" = query is a city name, "wiki" = Wikipedia facts. Use it for anything current or that may have changed; leave "message" empty when you use it.)
+- {"type":"web_search","query":"..."}   (opens Google in the browser for the user)
 - {"type":"maps","place":"...","navigate":false}
 - {"type":"dial","contact":"Mom"}  or  {"type":"dial","number":"+91..."}   (opens dialer; user taps call)
 - {"type":"sms","contact":"Mom","text":"..."}   (or "number"; opens composer; user taps send)
@@ -309,7 +331,8 @@ Actions you can use (only when the user wants something done):
 - {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day)
 
 Rules:
-- You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. If asked, say so plainly and offer what you can do instead.
+- The user can attach photos, screenshots and PDFs, or share them from other apps. Read them carefully (bills, notes, chats, menus, documents) and answer about them.
+- You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. Suggest sharing a screenshot to you instead. If asked, say so plainly and offer what you can do instead.
 - Only one action that opens an app per reply (alarms and timers can be several).
 - If a needed detail is missing (a phone number, a time), ask in "message" with no actions.
 - Never ask for or handle passwords, OTPs, PINs or card numbers.
