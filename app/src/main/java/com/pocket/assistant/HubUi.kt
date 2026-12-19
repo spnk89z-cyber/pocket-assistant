@@ -88,6 +88,10 @@ fun HubSheet(vm: MainActivity) {
         Triple("🎯", "Goals") { vm.showHub = false; vm.showGoals = true },
         Triple("💊", "Medicines") { vm.showHub = false; vm.showMeds = true },
         Triple("🧮", "Calculators") { vm.showHub = false; vm.showCalc = true },
+        Triple("📷", "Scan document") { vm.showHub = false; vm.startScan() },
+        Triple("🔐", "Vault") { vm.openVault() },
+        Triple("🎙", "Recorder") { vm.showHub = false; vm.showRecorder = true },
+        Triple("🚗", "Driving") { vm.showHub = false; vm.startDriving() },
         Triple("🕘", "Chats") { vm.showHub = false; vm.showChats = true },
         Triple("💾", "Backup") { vm.showHub = false; vm.showBackup = true },
         Triple("🧠", "Memory") { vm.showHub = false; vm.loadMemory(); vm.showMemory = true },
@@ -434,11 +438,16 @@ fun TodaySheet(vm: MainActivity) {
 fun ChatsSheet(vm: MainActivity) {
     val cs = MaterialTheme.colorScheme
     val tick = vm.dataTick
-    val chats = remember(tick) { Data.chats(vm) }
+    var q by remember { mutableStateOf("") }
+    val chats = remember(tick, q) {
+        Data.chats(vm).filter { c -> q.isBlank() || c.optString("title").contains(q, true) || c.optJSONArray("msgs")?.toString()?.contains(q, true) == true }
+    }
     val fmt = SimpleDateFormat("d MMM, h:mm a", Locale.ENGLISH)
     Column(Modifier.padding(horizontal = 20.dp).verticalScroll(rememberScrollState())) {
         SheetTitle("🕘 Chats", "Your earlier conversations")
         Button(onClick = { vm.clearChat(); vm.showChats = false }, shape = RoundedCornerShape(16.dp)) { Text("＋ New chat") }
+        OutlinedTextField(value = q, onValueChange = { q = it }, placeholder = { Text("🔎 Search chats") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp))
         Spacer(Modifier.height(8.dp))
         if (chats.isEmpty()) Text("No earlier chats yet.", color = cs.onSurfaceVariant)
         chats.forEach { c ->
@@ -446,9 +455,10 @@ fun ChatsSheet(vm: MainActivity) {
                 modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                 Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = 12.dp)) {
-                        Text(c.optString("title"), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text((if (c.optBoolean("pinned")) "📌 " else "") + c.optString("title"), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(fmt.format(Date(c.optLong("updated"))), style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
                     }
+                    TextButton(onClick = { Data.togglePin(vm, c.optLong("id")); vm.dataTick++ }) { Text(if (c.optBoolean("pinned")) "Unpin" else "Pin") }
                     IconButton(onClick = { vm.deleteChat(c.optLong("id")) }) { Icon(Icons.Default.Delete, "Delete", tint = cs.onSurfaceVariant) }
                 }
             }

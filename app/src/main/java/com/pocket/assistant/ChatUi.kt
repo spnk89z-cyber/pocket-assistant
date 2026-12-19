@@ -184,8 +184,11 @@ fun PocketTheme(pref: String = "system", content: @Composable () -> Unit) {
 fun PocketApp(vm: MainActivity) {
     PocketTheme(vm.theme) {
         val cs = MaterialTheme.colorScheme
+        LaunchedEffect(vm.dataTick) { try { Widgets.refresh(vm) } catch (e: Exception) { } }
         if (vm.locked) {
             LockScreen(vm)
+        } else if (vm.needsSetup) {
+            SetupScreen(vm)
         } else {
             Box(Modifier.fillMaxSize().background(cs.background)) {
                 AuroraBackground()
@@ -204,6 +207,7 @@ fun PocketApp(vm: MainActivity) {
                 }
                 AnimatedVisibility(visible = vm.translatorOpen, enter = fadeIn(), exit = fadeOut()) { TranslatorOverlay(vm) }
                 vm.quiz?.let { q -> QuizOverlay(vm, q) }
+                AnimatedVisibility(visible = vm.driving && vm.voice == VoiceState.Off, enter = fadeIn(), exit = fadeOut()) { DrivingOverlay(vm) }
             }
             Sheets(vm)
         }
@@ -281,6 +285,7 @@ private fun TopBar(vm: MainActivity) {
             val line = when {
                 vm.busy -> vm.status
                 vm.voice != VoiceState.Off -> "Voice chat"
+                vm.wakeListening -> "👂 Listening for “Hey ${vm.assistantName}”"
                 else -> if (vm.fast) "Online · fast mode" else "Online · smart mode"
             }
             AnimatedContent(targetState = line, label = "status") { s ->
@@ -299,6 +304,11 @@ private fun TopBar(vm: MainActivity) {
                     onClick = { menu = false; vm.showChats = true })
                 DropdownMenuItem(text = { Text("Live translator") }, leadingIcon = { Text("🌐") },
                     onClick = { menu = false; vm.translatorOpen = true })
+                DropdownMenuItem(text = { Text("Driving mode") }, leadingIcon = { Text("🚗") },
+                    onClick = { menu = false; vm.startDriving() })
+                DropdownMenuItem(text = { Text("Hands-free “Hey ${vm.assistantName}”") }, leadingIcon = { Text("👂") },
+                    trailingIcon = { if (vm.wakeOn) Icon(Icons.Default.Check, null) },
+                    onClick = { menu = false; vm.setWake(!vm.wakeOn) })
                 DropdownMenuItem(text = { Text("Memory") }, leadingIcon = { Text("🧠") },
                     onClick = { menu = false; vm.loadMemory(); vm.showMemory = true })
                 DropdownMenuItem(text = { Text("Read replies aloud") }, leadingIcon = { Icon(SpeakerIcon, null) },
@@ -819,6 +829,9 @@ private fun Sheets(vm: MainActivity) {
     FullSheet(vm.showMeds, { vm.showMeds = false }) { MedicinesSheet(vm) }
     FullSheet(vm.showCalc, { vm.showCalc = false }) { CalcSheet(vm) }
     FullSheet(vm.showBackup, { vm.showBackup = false }) { BackupSheet(vm) }
+    FullSheet(vm.showVault, { vm.showVault = false }) { VaultSheet(vm) }
+    if (vm.showRecorder) ModalBottomSheet(onDismissRequest = { if (!vm.recording) vm.showRecorder = false }) { RecorderSheet(vm) }
+    if (vm.scanPdf != null || vm.scanPages.isNotEmpty()) ScanResultDialog(vm)
 }
 
 @Composable
@@ -893,15 +906,33 @@ private fun SettingsSheet(vm: MainActivity) {
             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
 
         SectionLabel("Language")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("auto" to "Auto", "en" to "English", "hi" to "हिन्दी", "hinglish" to "Hinglish").forEach { (k, l) ->
-                FilterChip(selected = lang == k, onClick = { lang = k; if (k == "hi") voiceCode = "hi-IN" }, label = { Text(l) })
-            }
+        var pickLang by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { pickLang = true }, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Text(Languages.APP.find { it.code == lang }?.let { if (it.native != it.name && it.code !in listOf("auto", "en", "hinglish")) "${it.name} · ${it.native}" else it.name } ?: "Auto")
+        }
+        Text("Type in any script, including Indian languages in English letters. Voice works in each language your phone's speech and voice packs support.",
+            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        if (pickLang) {
+            AlertDialog(
+                onDismissRequest = { pickLang = false },
+                title = { Text("Reply language") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Languages.APP.forEach { l ->
+                            Text(if (l.native != l.name && l.code !in listOf("auto", "en", "hinglish")) "${l.name}  ·  ${l.native}" else l.name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (l.code == lang) cs.primary else cs.onSurface,
+                                modifier = Modifier.fillMaxWidth().clickable { lang = l.code; pickLang = false }.padding(vertical = 10.dp))
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { pickLang = false }) { Text("Close") } }
+            )
         }
 
         SectionLabel("Voice")
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("en-IN" to "Indian English", "en-GB" to "British", "en-US" to "American", "hi-IN" to "Hindi").forEach { (k, l) ->
+            listOf("match" to "Match language", "en-IN" to "Indian English", "en-GB" to "British", "en-US" to "American").forEach { (k, l) ->
                 FilterChip(selected = voiceCode == k, onClick = { voiceCode = k }, label = { Text(l) })
             }
         }
@@ -963,7 +994,8 @@ private fun SettingsSheet(vm: MainActivity) {
             Triple(Smart.EVENT_ALERTS, "📅 Event alerts", "A heads-up 15 minutes before calendar events"),
             Triple(Smart.BIRTHDAYS, "🎂 Birthday reminders", "From your contacts, with a wish ready to send"),
             Triple(Smart.AUTO_MEMORY, "🧠 Auto-memory", "Remembers lasting facts you mention in chat"),
-            Triple(Smart.UPDATES, "✨ Update alerts", "Tells you when a new version is ready")
+            Triple(Smart.UPDATES, "✨ Update alerts", "Tells you when a new version is ready"),
+            Triple("wake_word", "👂 Hands-free wake word", "Say “Hey ${vm.assistantName}” while the app is open (screen stays on while charging)")
         ).forEach { (k, title, sub) ->
             val on = remember(tick, k) { Smart.on(vm, k) }
             Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -971,7 +1003,7 @@ private fun SettingsSheet(vm: MainActivity) {
                     Text(title)
                     Text(sub, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 }
-                Switch(checked = on, onCheckedChange = { vm.setSmart(k, it) })
+                Switch(checked = if (k == "wake_word") vm.wakeOn else on, onCheckedChange = { if (k == "wake_word") vm.setWake(it) else vm.setSmart(k, it) })
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {

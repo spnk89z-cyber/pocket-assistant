@@ -13,10 +13,26 @@ android {
         targetSdk = 34
         // GitHub passes its build number, so the app can tell when a newer build exists
         versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 8
-        versionName = "3.2"
+        versionName = "4.0"
+    }
+
+    // One permanent signing key (from GitHub secrets) so every update installs over the last one.
+    val keyPath = System.getenv("POCKET_KEYSTORE")
+    signingConfigs {
+        if (keyPath != null) {
+            create("pocket") {
+                storeFile = file(keyPath)
+                storePassword = System.getenv("POCKET_KEY_PASS")
+                keyAlias = System.getenv("POCKET_KEY_ALIAS") ?: "pocket"
+                keyPassword = System.getenv("POCKET_KEY_PASS")
+            }
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            if (keyPath != null) signingConfig = signingConfigs.getByName("pocket")
+        }
         release {
             isMinifyEnabled = false
         }
@@ -55,4 +71,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.fragment:fragment-ktx:1.8.3")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
 }

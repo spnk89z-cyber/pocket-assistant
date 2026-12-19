@@ -22,6 +22,24 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      # Signing: uses the permanent key in the repository secrets if it's there;
+      # otherwise reuses one cached debug key so updates still install over each other.
+      - name: Use the permanent signing key
+        env:
+          KEY_B64: ${{ secrets.SIGNING_KEY_B64 }}
+          KEY_PASS: ${{ secrets.SIGNING_PASSWORD }}
+        if: ${{ env.KEY_B64 != '' }}
+        run: |
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/pocket.jks"
+          echo "POCKET_KEYSTORE=$RUNNER_TEMP/pocket.jks" >> "$GITHUB_ENV"
+          echo "POCKET_KEY_PASS=$KEY_PASS" >> "$GITHUB_ENV"
+
+      - name: Reuse the debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: pocket-debug-keystore-v1
+
       - name: Build the APK
         run: gradle assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }}
 

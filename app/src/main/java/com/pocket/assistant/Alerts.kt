@@ -167,6 +167,7 @@ object Alerts {
             sp.edit().putString("alerted", done.takeLast(120).joinToString(",")).apply()
         }
         moneyAlerts(ctx)
+        try { Widgets.refresh(ctx) } catch (e: Exception) { }
         if (Smart.on(ctx, Smart.BIRTHDAYS)) {
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)

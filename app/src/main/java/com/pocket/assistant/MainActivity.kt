@@ -23,7 +23,11 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,6 +94,20 @@ class MainActivity : FragmentActivity() {
     var showMeds by mutableStateOf(false)
     var showCalc by mutableStateOf(false)
     var showBackup by mutableStateOf(false)
+
+    // Phase 3
+    var showVault by mutableStateOf(false)
+    var showRecorder by mutableStateOf(false)
+    var recording by mutableStateOf(false)
+    var driving by mutableStateOf(false)
+    var wakeOn by mutableStateOf(false)
+    var wakeListening by mutableStateOf(false)
+    var scanPdf by mutableStateOf<Uri?>(null)
+    var scanPages by mutableStateOf<List<Uri>>(emptyList())
+    var needsSetup by mutableStateOf(false)
+    var setupStatus by mutableStateOf("")
+    private var resumed = false
+    private var speakNext = false
     var dataTick by mutableIntStateOf(0)          // bump to refresh lists, expenses, notes
     var theme by mutableStateOf("system")
     var assistantName by mutableStateOf("Pocket")
@@ -138,6 +156,20 @@ class MainActivity : FragmentActivity() {
         uri?.let { writeTo(it, Backup.expensesCsv(this), "Expenses exported ✅") }
     }
     private val importDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { restoreFrom(it) } }
+    private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        if (res.resultCode == RESULT_OK) {
+            val r = GmsDocumentScanningResult.fromActivityResultIntent(res.data)
+            scanPages = r?.pages?.map { it.imageUri } ?: emptyList()
+            scanPdf = r?.pdf?.uri
+        }
+    }
+    private val savePdf = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val src = scanPdf
+        if (uri != null && src != null) try {
+            contentResolver.openInputStream(src)?.use { inp -> contentResolver.openOutputStream(uri)?.use { inp.copyTo(it) } }
+            toast("PDF saved ✅")
+        } catch (e: Exception) { toast("Couldn't save the PDF.") }
+    }
     private val captureUri: Uri get() = Uri.parse("content://${CaptureProvider.AUTHORITY}/capture.jpg")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,10 +183,10 @@ class MainActivity : FragmentActivity() {
         loadAgents(); loadMemory(); restoreChat()
 
         engine = VoiceEngine(this,
-            onPartial = { t -> transcript = t; if (dictating) input = t },
-            onFinal = { t -> if (trListening != null) translateHeard(t) else onHeard(t) },
+            onPartial = { t -> if (wakeListening) checkWake(t, false) else { transcript = t; if (dictating) input = t } },
+            onFinal = { t -> if (wakeListening) checkWake(t, true) else if (trListening != null) translateHeard(t) else onHeard(t) },
             onLevel = { l -> level = l },
-            onError = { code -> if (trListening != null) { trListening = null } else onVoiceError(code) })
+            onError = { code -> if (wakeListening) { wakeListening = false; ui.postDelayed({ startWake() }, 800) } else if (trListening != null) { trListening = null } else onVoiceError(code) })
         setupTts()
         Notify.ensureChannel(this)
         Scheduler.restoreAll(this)
@@ -165,7 +197,8 @@ class MainActivity : FragmentActivity() {
         Habits.scheduleAll(this)
         checkUpdates(false)
 
-        if (Prefs.apiKey(this).isBlank()) showSettings = true
+        needsSetup = Prefs.apiKey(this).isBlank()
+        wakeOn = Smart.on(this, "wake_word") && Smart.prefs(this).contains("wake_word")
         if (!Store.askedPermissions(this)) { Store.setAskedPermissions(this); requestBasicPermissions() }
         handleIntent(intent)
     }
@@ -183,7 +216,20 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         if (locked) ui.postDelayed({ unlock() }, 250)
+        ui.postDelayed({ startWake() }, 600)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        stopWake()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (needsSetup || showSettings)) checkClipboardForKey()
     }
 
     override fun onStop() {
@@ -204,6 +250,7 @@ class MainActivity : FragmentActivity() {
         if (i == null) return
         when (i.action) {
             ACTION_VOICE -> { i.action = null; ui.postDelayed({ startVoice() }, 300) }
+            ACTION_OPEN -> { val sc = i.getStringExtra("screen").orEmpty(); i.action = null; openScreen(when (sc) { "agenda" -> "calendar"; "todo" -> "lists"; "money" -> "expenses"; else -> sc }) }
             ACTION_ASK -> {
                 val prompt = i.getStringExtra("prompt")
                 i.action = null; i.removeExtra("prompt")
@@ -288,6 +335,8 @@ class MainActivity : FragmentActivity() {
                 reply.suggestions.clear()
                 for (i in 0 until minOf(3, a.length())) a.optString(i).takeIf { it.isNotBlank() }?.let { reply.suggestions.add(it) }
             }
+            "speak" -> speakNext = true
+            "open_screen" -> ui.postDelayed({ openScreen(data.optString("screen")) }, 300)
             "translator" -> {
                 data.optString("from").takeIf { it.isNotBlank() }?.let { trFrom = it }
                 data.optString("to").takeIf { it.isNotBlank() }?.let { trTo = it }
@@ -309,7 +358,8 @@ class MainActivity : FragmentActivity() {
             if (reply.chips.isEmpty()) "" else ". " + reply.chips.joinToString(". ")
         if (voice != VoiceState.Off) {
             if (speakable.isNotBlank()) { voice = VoiceState.Speaking; speak(speakable) } else listenAgain()
-        } else if (speakReplies && speakable.isNotBlank()) speak(speakable)
+        } else if ((speakReplies || speakNext || driving) && speakable.isNotBlank()) speak(speakable)
+        speakNext = false
     }
 
     fun stop() { agent?.stopped = true }
@@ -401,6 +451,7 @@ class MainActivity : FragmentActivity() {
     /** The mic in the message bar: speak once, see the words appear, then it sends. */
     fun dictate() {
         if (dictating) { engine.stop(); return }
+        stopWake()
         withMic {
             dictating = true
             transcript = ""
@@ -410,6 +461,7 @@ class MainActivity : FragmentActivity() {
 
     fun startVoice() {
         if (voice != VoiceState.Off) return
+        stopWake()
         withMic {
             voiceRetries = 0
             voice = VoiceState.Listening
@@ -424,6 +476,7 @@ class MainActivity : FragmentActivity() {
         engine.cancel()
         tts?.stop(); speaking = 0
         level = 0f
+        ui.postDelayed({ startWake() }, 1200)
     }
 
     /** Tap the orb: interrupt speaking and listen. */
@@ -501,7 +554,7 @@ class MainActivity : FragmentActivity() {
     }
 
     fun applyVoice() {
-        val v = Data.voice(this).split("-")
+        val v = Data.voiceTag(this).split("-")
         tts?.setLanguage(Locale(v[0], v.getOrElse(1) { "IN" }))
         tts?.setSpeechRate(Data.speechRate(this))
     }
@@ -672,6 +725,202 @@ class MainActivity : FragmentActivity() {
         if (key == Smart.UPDATES && on) checkUpdates(true)
     }
 
+    // ---------- Phase 3: wake word ----------
+
+    private fun wakeEligible() = wakeOn && resumed && !locked && voice == VoiceState.Off && !dictating && trListening == null &&
+        !busy && !recording && !translatorOpen && engine.available &&
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun startWake() {
+        if (!wakeEligible() || wakeListening) return
+        wakeListening = true
+        val charging = try { (getSystemService(Context.BATTERY_SERVICE) as android.os.BatteryManager).isCharging } catch (e: Exception) { false }
+        if (charging) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        engine.start(Data.speechLocale(this))
+    }
+
+    fun stopWake() {
+        if (wakeListening) { wakeListening = false; engine.cancel() }
+        if (!driving) window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun checkWake(text: String, final: Boolean) {
+        val t = text.lowercase()
+        val name = assistantName.lowercase()
+        if (t.contains("hey $name") || t.contains("hi $name") || t.contains("ok $name") || t.trim() == name || t.contains("hey pocket")) {
+            wakeListening = false
+            engine.cancel()
+            ui.postDelayed({ startVoice() }, 200)
+        } else if (final) {
+            wakeListening = false
+            ui.postDelayed({ startWake() }, 400)
+        }
+    }
+
+    fun setWake(on: Boolean) {
+        Smart.set(this, "wake_word", on)
+        wakeOn = on
+        if (on) withMic { startWake(); toast("Say “Hey $assistantName” while the app is open") } else stopWake()
+        dataTick++
+    }
+
+    // ---------- Phase 3: driving mode ----------
+
+    fun startDriving() {
+        driving = true
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        refreshLocation()
+    }
+
+    fun stopDriving() {
+        driving = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    fun navigate(place: String) {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(place)))) }
+        catch (e: Exception) { openUrl("https://www.google.com/maps/dir/?api=1&destination=" + Uri.encode(place)) }
+    }
+
+    fun shareLocation() {
+        val l = Loc.last(this)
+        if (l == null) { toast("Location not available. Allow location in Settings."); return }
+        val text = "📍 I'm here: https://maps.google.com/?q=${l.latitude},${l.longitude}"
+        val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+        startActivity(Intent.createChooser(i, "Share my location"))
+    }
+
+    fun playMusic() {
+        try {
+            startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                .putExtra(android.app.SearchManager.QUERY, "").putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*"))
+        } catch (e: Exception) { openUrl("https://music.youtube.com") }
+    }
+
+    // ---------- Phase 3: scanner, vault, recorder ----------
+
+    fun startScan() {
+        val opts = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(true)
+            .setPageLimit(20)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG, GmsDocumentScannerOptions.RESULT_FORMAT_PDF)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .build()
+        GmsDocumentScanning.getClient(opts).getStartScanIntent(this)
+            .addOnSuccessListener { scanLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+            .addOnFailureListener { toast("The scanner needs Google Play services. Use 📎 → Camera instead.") }
+    }
+
+    fun saveScanPdf() { savePdf.launch("scan-" + java.text.SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(java.util.Date()) + ".pdf") }
+
+    fun askAboutScan(prompt: String) {
+        val src = scanPdf ?: scanPages.firstOrNull() ?: return
+        scanPdf = null; scanPages = emptyList()
+        thread {
+            try {
+                val a = Files.load(applicationContext, src)
+                ui.post { send(if (prompt.startsWith("Extract")) "📄 Extract text from my scan" else "📄 About my scan", prompt, listOf(a)) }
+            } catch (e: Exception) { ui.post { toast(e.message ?: "Couldn't read the scan.") } }
+        }
+    }
+
+    fun scanToVault(title: String) {
+        val page = scanPages.firstOrNull() ?: return
+        scanPdf = null; scanPages = emptyList()
+        thread {
+            try {
+                val a = Files.load(applicationContext, page)
+                Vault.add(applicationContext, title, "Scanned document", 0L, a.base64)
+                ui.post { dataTick++; toast("Saved to your vault 🔐") }
+            } catch (e: Exception) { ui.post { toast("Couldn't save it.") } }
+        }
+    }
+
+    fun openVault() {
+        showHub = false
+        if (!lockAvailable()) { showVault = true; toast("Tip: set a screen lock on your phone to protect the vault."); return }
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { showVault = true }
+        })
+        prompt.authenticate(BiometricPrompt.PromptInfo.Builder().setTitle("Open your vault")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL).build())
+    }
+
+    fun askAboutVaultItem(item: JSONObject) {
+        showVault = false
+        val files = item.optString("image").takeIf { it.isNotBlank() }?.let { listOf(Attachment("image/jpeg", it, "🔐 ${item.optString("title")}")) } ?: emptyList()
+        val q = "Here is \"${item.optString("title")}\" from my vault: ${item.optString("body")}. Tell me the key details and any expiry or renewal dates."
+        send("🔐 Ask about ${item.optString("title")}", q, files)
+    }
+
+    fun startRecording() {
+        stopWake()
+        withMic {
+            if (Recorder.start(this)) { recording = true; window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            else toast("Couldn't start recording.")
+        }
+    }
+
+    fun stopRecording() {
+        Recorder.stop(); recording = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    fun summariseRecording(kind: String) {
+        val a = Recorder.attachment()
+        if (a == null) { toast("The recording is too short or longer than about an hour."); return }
+        showRecorder = false
+        val prompt = "This is an audio recording of a $kind. Give me: 1) a short summary, 2) the key points, 3) action items with owners and dates if mentioned, 4) a clean transcript. " +
+            "Then save the summary and key points with note_add, and add the action items with todo_add (list \"To-do\")."
+        send("🎙 Summarise my $kind recording", prompt, listOf(a))
+    }
+
+    // ---------- Phase 3: screens and setup ----------
+
+    fun openScreen(name: String) {
+        showHub = false
+        when (name) {
+            "lists" -> showLists = true; "expenses" -> showExpenses = true; "notes" -> showNotes = true
+            "calendar", "today" -> showToday = true; "habits" -> showHabits = true; "bills" -> showBills = true
+            "people" -> showPeople = true; "goals" -> showGoals = true; "medicines" -> showMeds = true
+            "calculators" -> showCalc = true; "vault" -> openVault(); "recorder" -> showRecorder = true
+            "scanner" -> startScan(); "driving" -> startDriving(); "translator" -> translatorOpen = true
+            "backup" -> showBackup = true; "settings" -> showSettings = true; "chats" -> showChats = true
+        }
+    }
+
+    fun openKeyPage() {
+        setupStatus = "Create a key, tap Copy, then come back here."
+        openUrl("https://aistudio.google.com/apikey")
+    }
+
+    private fun checkClipboardForKey() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            val key = Regex("AIza[0-9A-Za-z_\\-]{35}").find(text)?.value ?: return
+            if (key == Prefs.apiKey(this)) return
+            tryKey(key)
+        } catch (e: Exception) { }
+    }
+
+    fun tryKey(key: String) {
+        val k = key.trim()
+        if (!Regex("^AIza[0-9A-Za-z_\\-]{35}$").matches(k)) { setupStatus = "That doesn't look like a Gemini key. It starts with AIza."; return }
+        setupStatus = "Checking your key…"
+        thread {
+            val ok = try { Models.discover(k).isNotEmpty() } catch (e: Exception) { false }
+            ui.post {
+                if (ok) {
+                    Prefs.save(this, k, Prefs.model(this))
+                    needsSetup = false; setupStatus = ""
+                    toast("Key added ✅ You're all set!")
+                    dataTick++
+                } else setupStatus = "Google didn't accept that key. Check you copied the whole key and you're online."
+            }
+        }
+    }
+
     // ---------- Backup ----------
 
     fun backupNow() { showBackup = false; exportDoc.launch("pocket-backup-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date()) + ".json") }
@@ -765,6 +1014,7 @@ class MainActivity : FragmentActivity() {
 
     fun trSpeak(side: Int) {
         if (trListening != null) { engine.stop(); return }
+        stopWake()
         withMic {
             trListening = side
             if (engine.available) engine.start(if (side == 0) trFrom else trTo)
@@ -816,15 +1066,11 @@ class MainActivity : FragmentActivity() {
     }
 
     companion object {
-        val LANGUAGES = listOf(
-            "en-IN" to "English", "hi-IN" to "Hindi", "mr-IN" to "Marathi", "bn-IN" to "Bengali", "ta-IN" to "Tamil",
-            "te-IN" to "Telugu", "gu-IN" to "Gujarati", "kn-IN" to "Kannada", "ml-IN" to "Malayalam", "pa-IN" to "Punjabi",
-            "ur-IN" to "Urdu", "es-ES" to "Spanish", "fr-FR" to "French", "de-DE" to "German", "ar-SA" to "Arabic",
-            "zh-CN" to "Chinese", "ja-JP" to "Japanese", "ru-RU" to "Russian"
-        )
+        val LANGUAGES = Languages.TRANSLATOR
         fun langName(code: String) = LANGUAGES.find { it.first == code }?.second ?: code
         const val ACTION_VOICE = "com.pocket.assistant.VOICE"
         const val ACTION_ASK = "com.pocket.assistant.ASK"
+        const val ACTION_OPEN = "com.pocket.assistant.OPEN"
         val STOP_WORDS = listOf("stop", "bye", "goodbye", "exit", "end", "quit", "band karo", "bas", "that's all")
     }
 }

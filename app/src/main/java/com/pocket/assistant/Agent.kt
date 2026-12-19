@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
+import android.app.SearchManager
 import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import org.json.JSONArray
@@ -147,11 +149,11 @@ class Agent(
         }
     } catch (e: Exception) { "(Lookup failed: ${e.javaClass.simpleName})" }
 
-    private fun languageRule(): String = when (Data.language(ctx)) {
-        "hi" -> "LANGUAGE: Always reply in simple Hindi (Devanagari script)."
-        "hinglish" -> "LANGUAGE: Always reply in Hinglish (Hindi written in English letters, mixed naturally with English)."
+    private fun languageRule(): String = when (val l = Data.language(ctx)) {
+        "auto" -> "LANGUAGE: Reply in the same language and script the user writes in. Users often type Indian languages in English letters (e.g. \"kal meeting kitne baje hai\") or mix languages; understand it and reply the same way."
         "en" -> "LANGUAGE: Always reply in English."
-        else -> "LANGUAGE: Reply in the same language and script the user writes in (English, Hindi, Hinglish or any other)."
+        "hinglish" -> "LANGUAGE: Always reply in Hinglish (Hindi written in English letters, mixed naturally with English)."
+        else -> "LANGUAGE: Always reply in ${Languages.name(l)} using its native script, even if the user writes in English letters or mixes languages. Keep names, numbers and app names readable."
     }
 
     private fun streamVisible(system: String, contents: JSONArray): String =
@@ -344,7 +346,29 @@ class Agent(
                 "🗒 Saved to notes"
             }
             "note_delete" -> if (Data.deleteNoteMatching(ctx, a.optString("text"))) "🗑 Note deleted." else "⚠ I couldn't find that note."
-            "quiz", "suggest", "translator" -> { onUi(a.optString("type"), a); "" }
+            "quiz", "suggest", "translator", "speak", "open_screen" -> { onUi(a.optString("type"), a); "" }
+            "play" -> {
+                val q = a.optString("query").ifBlank { a.optString("what", "music") }
+                val app = a.optString("app").lowercase()
+                val pkg = when {
+                    app.contains("spotify") -> "com.spotify.music"
+                    app.contains("youtube music") || app == "ytmusic" -> "com.google.android.apps.youtube.music"
+                    app.contains("saavn") -> "com.jio.media.jiobeats"
+                    app.contains("gaana") -> "com.gaana"
+                    app.contains("wynk") -> "com.bsbportal.music"
+                    app.contains("youtube") -> "com.google.android.youtube"
+                    else -> null
+                }
+                val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                    .putExtra(SearchManager.QUERY, q)
+                    .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                if (pkg != null) i.setPackage(pkg)
+                try { start(i); "🎵 Playing “$q”" + if (pkg != null) "" else " in your music app" }
+                catch (e: Exception) {
+                    start(Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=" + Uri.encode(q))))
+                    "🎵 Opening “$q” in YouTube Music"
+                }
+            }
             "bill_add" -> {
                 val next = parseTime(a.optString("next")) ?: return "⚠ When is the next payment due?"
                 Money.addBill(ctx, a.optString("name"), a.optDouble("amount", 0.0), a.optString("cycle", "monthly"), next, a.optString("category", "Bills"), a.optInt("remind_days", 2))
@@ -556,6 +580,11 @@ MONEY & HABITS:
 - {"type":"habit_done","name":"Drink water","count":1} / {"type":"habit_slip","name":"Smoking"} / {"type":"habit_remove","name":"..."}
 Be encouraging about habits, never guilt-tripping. For money questions give facts and options, not investment advice.
 
+MEDIA & APP:
+- {"type":"play","what":"music","query":"Arijit Singh hits","app":""}   (music, podcasts, radio stations or audiobooks; "app" optional: spotify, youtube music, jiosaavn, gaana, wynk, youtube)
+- {"type":"speak"}   (read your reply aloud, e.g. when asked to "read the news to me")
+- {"type":"open_screen","screen":"habits"}   (screens: lists, expenses, notes, calendar, habits, bills, people, goals, medicines, calculators, vault, recorder, scanner, driving, translator, backup, settings)
+
 LOOKUPS (the app fetches the data and asks you again; write nothing before <<ACTIONS>> when you use them):
 - {"type":"calc","kind":"emi","principal":500000,"rate":9.5,"months":60}   (ALWAYS use calc for numbers: kinds emi, sip {monthly,rate,months}, gst {amount,rate,inclusive}, split {amount,people,tip}, currency {amount,from,to} with live rates)
 - {"type":"money_query"}   (bills, income, lent/borrowed, goals, medicines in detail)
@@ -579,7 +608,7 @@ Rules:
 
         const val MARKER = "<<ACTIONS>>"
 
-        val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing",
+        val NO_SCREEN = setOf("speak", "open_screen", "set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing",
             "calendar_add", "calendar_move", "todo_add", "todo_done", "todo_remove", "expense_add", "set_budget",
             "note_add", "note_delete", "quiz", "suggest", "translator",
             "bill_add", "bill_paid", "bill_remove", "income_add", "iou_add", "iou_settle", "split", "goal_add", "goal_save",

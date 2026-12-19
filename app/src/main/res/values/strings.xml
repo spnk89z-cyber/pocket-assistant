@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="widget_desc">Ask Pocket Assistant or start a voice chat in one tap</string>
+    <string name="widget_agenda_desc">Today\'s events and reminders</string>
+    <string name="widget_todo_desc">Your to-dos and habits for today</string>
+    <string name="widget_money_desc">This month\'s spending and next bill</string>
 </resources>

@@ -115,12 +115,16 @@ object Data {
     }
 
     // ---------------- Chat history: [{id, title, updated, msgs}]
-    fun chats(ctx: Context): List<JSONObject> = list(arr(ctx, "chats")).sortedByDescending { it.optLong("updated") }
+    fun chats(ctx: Context): List<JSONObject> = list(arr(ctx, "chats"))
+        .sortedWith(compareByDescending<JSONObject> { it.optBoolean("pinned") }.thenByDescending { it.optLong("updated") })
+    fun togglePin(ctx: Context, id: Long) {
+        val l = list(arr(ctx, "chats")); l.find { it.optLong("id") == id }?.let { it.put("pinned", !it.optBoolean("pinned")) }; save(ctx, "chats", l)
+    }
     fun archiveChat(ctx: Context, title: String, msgs: JSONArray) {
         if (msgs.length() == 0) return
         val l = list(arr(ctx, "chats"))
         l.add(JSONObject().put("id", newId()).put("title", title).put("updated", System.currentTimeMillis()).put("msgs", msgs))
-        save(ctx, "chats", l.sortedByDescending { it.optLong("updated") }.take(40))
+        save(ctx, "chats", l.sortedWith(compareByDescending<JSONObject> { it.optBoolean("pinned") }.thenByDescending { it.optLong("updated") }).take(60))
     }
     fun removeChat(ctx: Context, id: Long) = save(ctx, "chats", list(arr(ctx, "chats")).filter { it.optLong("id") != id })
 
@@ -138,7 +142,7 @@ object Data {
     fun city(ctx: Context): String = p(ctx).getString("city", "") ?: ""
     fun setCity(ctx: Context, s: String) { p(ctx).edit().putString("city", s).apply() }
 
-    fun speechLocale(ctx: Context): String = if (language(ctx) == "hi") "hi-IN" else "en-IN"
+    fun speechLocale(ctx: Context): String = Languages.speechTag(language(ctx))
 
     // ---------------- Personality
     fun assistantName(ctx: Context): String = (p(ctx).getString("aname", "Pocket") ?: "Pocket").ifBlank { "Pocket" }
@@ -148,8 +152,15 @@ object Data {
     fun setPersonality(ctx: Context, s: String) { p(ctx).edit().putString("persona", s).apply() }
     fun addressAs(ctx: Context): String = p(ctx).getString("address", "") ?: ""
     fun setAddressAs(ctx: Context, s: String) { p(ctx).edit().putString("address", s.trim().take(30)).apply() }
-    /** en-IN, en-GB, en-US, hi-IN */
-    fun voice(ctx: Context): String = p(ctx).getString("voice", "en-IN") ?: "en-IN"
+    /** "match" (speak in the app language), en-IN, en-GB, en-US, hi-IN */
+    fun voice(ctx: Context): String = p(ctx).getString("voice", "match") ?: "match"
+    /** The voice actually used: "match" follows the app language. */
+    fun voiceTag(ctx: Context): String {
+        val v = voice(ctx)
+        if (v != "match") return v
+        val lang = language(ctx)
+        return if (lang in listOf("auto", "en", "hinglish")) "en-IN" else Languages.speechTag(lang)
+    }
     fun setVoice(ctx: Context, s: String) { p(ctx).edit().putString("voice", s).apply() }
     fun speechRate(ctx: Context): Float = p(ctx).getFloat("rate", 1.0f)
     fun setSpeechRate(ctx: Context, r: Float) { p(ctx).edit().putFloat("rate", r).apply() }
