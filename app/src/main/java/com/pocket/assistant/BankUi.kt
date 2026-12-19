@@ -71,6 +71,9 @@ fun BankSheet(vm: MainActivity) {
         Text("Or share from any app: long-press a bank SMS → Share → Pocket (or select the text → Ask Pocket), or share a GPay/PhonePe/Paytm screenshot and tap “🏦 Add to transactions”.",
             style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
 
+        Spacer(Modifier.height(12.dp))
+        AutoSmsCard(vm)
+
         if (accounts.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             Text("Balances", style = MaterialTheme.typography.labelLarge, color = cs.primary)
@@ -110,7 +113,7 @@ fun BankSheet(vm: MainActivity) {
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
             }
         }
-        Text("Why not read SMS automatically? Play Protect blocks SMS access for apps installed outside the Play Store, and your work profile can't turn that off.",
+        Text("Pocket can't read SMS directly: Play Protect blocks that permission for apps installed outside the Play Store. MacroDroid (from the Play Store) passes bank messages to Pocket instead.",
             style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 14.dp))
         Spacer(Modifier.height(28.dp))
     }
@@ -179,4 +182,71 @@ fun TagDialog(vm: MainActivity, e: JSONObject) {
         confirmButton = { TextButton(onClick = { vm.tagTransaction(e, cat, label, remember) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = { vm.tagFor = null }) { Text("Cancel") } }
     )
+}
+
+
+/** Setup and status for automatic bank SMS through MacroDroid. */
+@Composable
+private fun AutoSmsCard(vm: MainActivity) {
+    val cs = MaterialTheme.colorScheme
+    val tick = vm.dataTick
+    val code = remember(tick) { SmsBridge.code(vm) }
+    val last = remember(tick) { SmsBridge.lastAt(vm) }
+    val count = remember(tick) { SmsBridge.count(vm) }
+    val rejected = remember(tick) { SmsBridge.rejected(vm) }
+    var notify by remember(tick) { mutableStateOf(SmsBridge.notifyOn(vm)) }
+    var open by remember { mutableStateOf(last == 0L) }
+    Surface(shape = RoundedCornerShape(20.dp), color = cs.primaryContainer, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("⚡ Automatic bank SMS", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer)
+                    Text(
+                        if (last > 0) "✅ Working · $count message(s) logged · last " + SimpleDateFormat("d MMM, h:mm a", Locale.ENGLISH).format(Date(last))
+                        else "Not set up yet · uses the free MacroDroid app",
+                        style = MaterialTheme.typography.labelMedium, color = cs.onPrimaryContainer
+                    )
+                    if (rejected > 0 && last == 0L) Text("⚠ $rejected message(s) arrived with the wrong pairing code", style = MaterialTheme.typography.labelSmall, color = cs.error)
+                }
+                TextButton(onClick = { open = !open }) { Text(if (open) "Hide" else "Set up") }
+            }
+            if (open) {
+                Spacer(Modifier.height(8.dp))
+                Text("Your private pairing code", style = MaterialTheme.typography.labelLarge, color = cs.onPrimaryContainer)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(code, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.copy(code) }) { Text("Copy") }
+                }
+                val steps = listOf(
+                    "Install MacroDroid from the Play Store (free) and open it.",
+                    "Tap Add Macro. Under Triggers tap ＋ → Call/SMS → SMS Received → Any Number → Any Content → OK. Allow SMS access when asked.",
+                    "Under Actions tap ＋ → Applications → Send Intent.",
+                    "Set Target to Broadcast. Action: ${SmsBridge.ACTION}",
+                    "Package: ${vm.packageName}    Class: ${SmsBridge.RECEIVER}",
+                    "Add extra 1 · Name: text · Value: tap the … (magic text) button → SMS Message.",
+                    "Add extra 2 · Name: token · Value: $code",
+                    "Tap OK, name the macro “Pocket bank SMS”, and save it (✓).",
+                    "In MacroDroid's settings, turn off battery optimisation for MacroDroid so it keeps working in the background.",
+                    "Done! The next bank SMS appears here within seconds. Messages that aren't bank transactions are ignored."
+                )
+                steps.forEachIndexed { i, st ->
+                    Row(Modifier.padding(vertical = 3.dp)) {
+                        Text("${i + 1}.", fontWeight = FontWeight.Bold, color = cs.onPrimaryContainer, modifier = Modifier.padding(end = 8.dp))
+                        Text(st, style = MaterialTheme.typography.bodyMedium, color = cs.onPrimaryContainer)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                    OutlinedButton(onClick = { vm.copy("Action: ${SmsBridge.ACTION}\nPackage: ${vm.packageName}\nClass: ${SmsBridge.RECEIVER}\nExtra text = SMS message\nExtra token = $code") }, shape = RoundedCornerShape(14.dp)) { Text("Copy all settings") }
+                    OutlinedButton(onClick = { vm.openUrl("https://play.google.com/store/apps/details?id=com.arlosoft.macrodroid") }, shape = RoundedCornerShape(14.dp)) { Text("Get MacroDroid") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+                    Checkbox(checked = notify, onCheckedChange = { notify = it; SmsBridge.setNotify(vm, it) })
+                    Text("Show a notification for each logged payment", style = MaterialTheme.typography.bodyMedium, color = cs.onPrimaryContainer)
+                }
+                Text("Privacy: messages are read on your phone only and never sent to the AI. Only messages with your pairing code are accepted.",
+                    style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer)
+                TextButton(onClick = { SmsBridge.newCode(vm); vm.dataTick++; vm.toast("New code made. Update it in your MacroDroid macro.") }) { Text("Make a new pairing code") }
+            }
+        }
+    }
 }

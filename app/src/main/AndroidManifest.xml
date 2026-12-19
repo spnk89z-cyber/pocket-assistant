@@ -160,6 +160,12 @@
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_money" />
         </receiver>
+        <!-- Bank SMS from MacroDroid: only accepted with your private pairing code -->
+        <receiver android:name=".SmsBridgeReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.pocket.assistant.BANK_SMS" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".ReminderReceiver" android:exported="false" />
         <receiver android:name=".ReminderActionReceiver" android:exported="false" />
         <receiver android:name=".EventAlertReceiver" android:exported="false" />

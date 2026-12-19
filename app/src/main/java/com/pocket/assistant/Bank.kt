@@ -330,3 +330,63 @@ object Bank {
         return sb.toString().trim()
     }
 }
+
+// ---------------------------------------------------------------- Automatic SMS via MacroDroid
+
+/** Pairing code and stats for the MacroDroid bridge. */
+object SmsBridge {
+    const val ACTION = "com.pocket.assistant.BANK_SMS"
+    const val RECEIVER = "com.pocket.assistant.SmsBridgeReceiver"
+    private fun p(ctx: Context) = ctx.getSharedPreferences("pocket_data", Context.MODE_PRIVATE)
+
+    fun code(ctx: Context): String {
+        p(ctx).getString("bridge_code", null)?.let { return it }
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val c = (1..8).map { chars[java.security.SecureRandom().nextInt(chars.length)] }.joinToString("")
+        p(ctx).edit().putString("bridge_code", c).apply()
+        return c
+    }
+    fun newCode(ctx: Context): String { p(ctx).edit().remove("bridge_code").apply(); return code(ctx) }
+    fun notifyOn(ctx: Context) = p(ctx).getBoolean("bridge_notify", true)
+    fun setNotify(ctx: Context, on: Boolean) { p(ctx).edit().putBoolean("bridge_notify", on).apply() }
+    fun lastAt(ctx: Context) = p(ctx).getLong("bridge_last", 0L)
+    fun count(ctx: Context) = p(ctx).getInt("bridge_count", 0)
+    fun rejected(ctx: Context) = p(ctx).getInt("bridge_rejected", 0)
+    internal fun mark(ctx: Context, ok: Boolean) {
+        val e = p(ctx).edit()
+        if (ok) e.putLong("bridge_last", System.currentTimeMillis()).putInt("bridge_count", count(ctx) + 1)
+        else e.putInt("bridge_rejected", rejected(ctx) + 1)
+        e.apply()
+    }
+}
+
+/**
+ * Receives incoming SMS text from MacroDroid. Only messages carrying your private pairing code are
+ * accepted; anything that isn't a bank transaction is ignored. Everything is parsed on the phone and
+ * nothing is sent to the AI or anywhere else.
+ */
+class SmsBridgeReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: android.content.Intent) {
+        val token = intent.getStringExtra("token")?.trim().orEmpty()
+        if (token.isEmpty() || !token.equals(SmsBridge.code(ctx), ignoreCase = true)) { SmsBridge.mark(ctx, false); return }
+        val text = (intent.getStringExtra("text") ?: intent.getStringExtra("sms") ?: intent.getStringExtra("message")).orEmpty()
+        val t = Bank.parseSms(text) ?: return
+        val r = Bank.import(ctx, listOf(t), "auto-sms")
+        SmsBridge.mark(ctx, true)
+        try { Widgets.refresh(ctx) } catch (e: Exception) { }
+        if (r.added == 0 || !SmsBridge.notifyOn(ctx)) return
+        val e = Data.expenses(ctx).firstOrNull { it.optString("ref") == t.ref && t.ref.isNotBlank() || (it.optDouble("amount") == t.amount && it.optString("key") == t.key) }
+        val title = if (t.debit) "💸 ${Data.money(t.amount)} · ${e?.optString("merchant") ?: t.payee}" else "💰 Received ${Data.money(t.amount)} · ${t.payee}"
+        val body = when {
+            !t.debit -> "Added to income"
+            e?.optBoolean("tagged") == true -> "Tagged ${e.optString("category")} automatically"
+            else -> "Tap to tag it once; future payments to this UPI ID will be tagged automatically"
+        }
+        val open = android.app.PendingIntent.getActivity(ctx, 8100,
+            android.content.Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN).putExtra("screen", "bank").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
+        val action = android.app.Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(ctx, android.R.drawable.ic_menu_edit),
+            if (e?.optBoolean("tagged") == true) "Change tag" else "Tag it", open).build()
+        Notify.show(ctx, 8100 + (System.currentTimeMillis() % 400).toInt(), title, body, listOf(action))
+    }
+}
