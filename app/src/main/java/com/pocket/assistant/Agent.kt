@@ -25,7 +25,8 @@ class Agent(
     private val onText: (String) -> Unit,      // the reply so far (streams in)
     private val onAction: (String) -> Unit,    // result of a phone action, e.g. "⏰ Alarm set for 7:00"
     private val onStatus: (String) -> Unit,    // "Thinking…", "Looking it up live…"
-    private val onDone: (String?) -> Unit      // null = OK, otherwise an error message
+    private val onDone: (String?) -> Unit,     // null = OK, otherwise an error message
+    private val onUi: (String, JSONObject) -> Unit = { _, _ -> }   // quiz, follow-up suggestions, translator
 ) {
     @Volatile var stopped = false
 
@@ -48,11 +49,16 @@ class Agent(
                     contents.put(Gemini.turn(t.first, t.second, if (k == turns.size - 1) files else emptyList()))
                 }
 
-                val system = SYSTEM +
+                val system = Data.personaRule(ctx) + "\n\n" + SYSTEM +
+                    "\n" + Data.deviceStatus(ctx) +
                     "\n\nNow: " + SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date()) +
                     "\nInstalled apps: " + installedApps().take(1500) +
                     "\nContacts access: " + (if (hasContacts()) "granted" else "not granted") +
-                    "\n\n" + Store.context(ctx)
+                    "\nCalendar access: " + (if (Cal.canRead(ctx)) "granted" else "not granted (ask the user to allow it in Settings if needed)") +
+                    "\n" + languageRule() +
+                    "\n\n" + Store.context(ctx) +
+                    "\n\n" + Data.context(ctx) +
+                    (if (Cal.canRead(ctx)) "\n\nToday's and tomorrow's calendar:\n" + Cal.describe(Cal.events(ctx, Cal.dayRange(0, 2).first, Cal.dayRange(0, 2).second).take(15)) else "")
 
                 onStatus(if (files.isEmpty()) "Thinking…" else "Reading your file…")
                 var raw = streamVisible(system, contents)
@@ -60,16 +66,16 @@ class Agent(
                 var parts = split(raw)
 
                 // Live information: fetch it, then stream a second answer that uses the results.
-                val lookups = parts.second.filter { it.optString("type") == "web_lookup" }.take(3)
+                val lookups = parts.second.filter { it.optString("type") in LOOKUPS }.take(4)
                 if (lookups.isNotEmpty()) {
                     onText("")
-                    onStatus("Looking it up live…")
-                    val results = lookups.joinToString("\n\n") { Web.lookup(it.optString("kind", "news"), it.optString("query")) }
+                    onStatus(if (lookups.any { it.optString("type") == "web_lookup" }) "Looking it up live…" else "Checking your data…")
+                    val results = lookups.joinToString("\n\n") { lookup(it) }
                     if (stopped) return@thread
                     contents.put(Gemini.turn("model", raw))
                     contents.put(Gemini.turn("user",
-                        "LIVE RESULTS (fetched just now):\n$results\n\nNow answer my request using these results. " +
-                        "Mention the sources (site names, and links for the most important ones). Do not use web_lookup again."))
+                        "RESULTS (fetched just now):\n$results\n\nNow answer my request using these results. " +
+                        "For web results mention the sources (site names, and links for the most important ones). Do not use lookups again."))
                     onStatus("Writing…")
                     raw = streamVisible(system, contents)
                     if (stopped) return@thread
@@ -77,7 +83,7 @@ class Agent(
                 }
 
                 val text = parts.first.trim()
-                val actions = parts.second.filter { it.optString("type") != "web_lookup" }
+                val actions = parts.second.filter { it.optString("type") !in LOOKUPS }
                 onText(if (text.isEmpty() && actions.isEmpty()) "Done ✅" else text)
 
                 var openedScreen = false
@@ -89,7 +95,7 @@ class Agent(
                         break
                     }
                     val done = perform(a)
-                    onAction(done)
+                    if (done.isNotBlank()) onAction(done)
                     if (opensScreen && !done.startsWith("⚠")) openedScreen = true
                 }
             } catch (e: Exception) {
@@ -98,6 +104,39 @@ class Agent(
                 onDone(error)
             }
         }
+    }
+
+    private fun lookup(a: JSONObject): String = try {
+        when (a.optString("type")) {
+            "notes_search" -> {
+                val found = Data.searchNotes(ctx, a.optString("query"))
+                if (found.isEmpty()) "Notes search for \"${a.optString("query")}\": nothing found."
+                else "Matching notes:\n" + found.joinToString("\n") { "- (id ${it.optLong("id")}) " + it.optString("text").take(600) }
+            }
+            "calendar_query" -> {
+                if (!Cal.canRead(ctx)) "Calendar access not granted. Ask the user to allow calendar in Settings."
+                else {
+                    val from = parseTime(a.optString("from")) ?: Cal.dayRange(0).first
+                    val to = parseTime(a.optString("to"))?.let { it + 86_400_000L } ?: (from + 7 * 86_400_000L)
+                    "Calendar events:\n" + Cal.describe(Cal.events(ctx, from, to))
+                }
+            }
+            "expenses_query" -> {
+                val m = Regex("(\\d{4})-(\\d{1,2})").find(a.optString("month"))
+                val now = java.util.Calendar.getInstance()
+                val y = m?.groupValues?.get(1)?.toInt() ?: now.get(java.util.Calendar.YEAR)
+                val mo = (m?.groupValues?.get(2)?.toInt() ?: (now.get(java.util.Calendar.MONTH) + 1)) - 1
+                Data.expensesSummary(ctx, y, mo)
+            }
+            else -> Web.lookup(a.optString("kind", "news"), a.optString("query"))
+        }
+    } catch (e: Exception) { "(Lookup failed: ${e.javaClass.simpleName})" }
+
+    private fun languageRule(): String = when (Data.language(ctx)) {
+        "hi" -> "LANGUAGE: Always reply in simple Hindi (Devanagari script)."
+        "hinglish" -> "LANGUAGE: Always reply in Hinglish (Hindi written in English letters, mixed naturally with English)."
+        "en" -> "LANGUAGE: Always reply in English."
+        else -> "LANGUAGE: Reply in the same language and script the user writes in (English, Hindi, Hinglish or any other)."
     }
 
     private fun streamVisible(system: String, contents: JSONArray): String =
@@ -206,7 +245,15 @@ class Agent(
                     .putExtra(Intent.EXTRA_TEXT, a.optString("body")))
                 "✉ Email ready. Check it and tap send yourself."
             }
-            "calendar_event" -> {
+            "calendar_add", "calendar_event" -> {
+                val begin0 = parseTime(a.optString("start"))
+                val end0 = parseTime(a.optString("end"))
+                if (begin0 != null) {
+                    val id = Cal.add(ctx, a.optString("title"), begin0, end0 ?: (begin0 + 3_600_000), a.optString("location"),
+                        a.optString("notes"), a.optBoolean("all_day"))
+                    if (id != null) return "📅 Added to your calendar: ${a.optString("title")}, " +
+                        SimpleDateFormat("EEE d MMM, h:mm a", Locale.ENGLISH).format(Date(begin0))
+                }
                 val i = Intent(Intent.ACTION_INSERT).setData(CalendarContract.Events.CONTENT_URI)
                     .putExtra(CalendarContract.Events.TITLE, a.optString("title"))
                     .putExtra(CalendarContract.Events.EVENT_LOCATION, a.optString("location"))
@@ -219,13 +266,70 @@ class Agent(
                 "📅 Event ready in your calendar. Tap save to keep it."
             }
             "reminder" -> {
-                val at = parseTime(a.optString("at")) ?: return "⚠ I need a date and time for that reminder."
-                if (at <= System.currentTimeMillis()) return "⚠ That time has already passed. Give me a later time."
+                var at = parseTime(a.optString("at")) ?: return "⚠ I need a date and time for that reminder."
+                val repeat = a.optString("repeat").lowercase().let { if (it in setOf("daily", "weekly", "monthly", "weekdays")) it else "" }
+                if (at <= System.currentTimeMillis()) {
+                    at = (if (repeat.isNotEmpty()) Scheduler.nextTime(at, repeat) else null)
+                        ?: return "⚠ That time has already passed. Give me a later time."
+                }
                 val text = a.optString("text", "Reminder")
-                val id = Store.addReminder(ctx, at, text)
+                val id = Store.addReminder(ctx, at, text, repeat)
                 Scheduler.scheduleReminder(ctx, id, at, text)
-                "🔔 I'll remind you " + SimpleDateFormat("EEE d MMM 'at' h:mm a", Locale.ENGLISH).format(Date(at)) + ": $text"
+                val whenText = SimpleDateFormat("EEE d MMM 'at' h:mm a", Locale.ENGLISH).format(Date(at))
+                if (repeat.isNotEmpty()) "🔁 Repeating $repeat from $whenText: $text" else "🔔 I'll remind you $whenText: $text"
             }
+            "calendar_move" -> {
+                val begin = parseTime(a.optString("start")) ?: return "⚠ I need the new time."
+                val end = parseTime(a.optString("end")) ?: (begin + 3_600_000)
+                if (Cal.move(ctx, a.optLong("id"), begin, end)) "📅 Moved to " + SimpleDateFormat("EEE d MMM, h:mm a", Locale.ENGLISH).format(Date(begin))
+                else "⚠ I couldn't move that event. Allow calendar access in Settings, or edit it in your calendar app."
+            }
+            "calendar_open" -> {
+                start(Intent(Intent.ACTION_VIEW, android.content.ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, a.optLong("id"))))
+                "📅 Opened the event in your calendar."
+            }
+            "todo_add" -> {
+                val listName = Data.normaliseList(a.optString("list", "To-do"))
+                val items = a.optJSONArray("items")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } }
+                    ?: listOf(a.optString("text"))
+                val due = parseTime(a.optString("due")) ?: 0L
+                items.filter { it.isNotBlank() }.forEach { Data.addTodo(ctx, listName, it, due) }
+                "✅ Added to $listName: " + items.filter { it.isNotBlank() }.joinToString(", ")
+            }
+            "todo_done" -> {
+                val t = Data.findTodo(ctx, a.optString("text")) ?: return "⚠ I couldn't find \"${a.optString("text")}\" in your lists."
+                Data.setDone(ctx, t.optLong("id"), true)
+                "☑️ Ticked off: ${t.optString("text")}"
+            }
+            "todo_remove" -> {
+                val t = Data.findTodo(ctx, a.optString("text")) ?: return "⚠ I couldn't find \"${a.optString("text")}\" in your lists."
+                Data.removeTodo(ctx, t.optLong("id"))
+                "🗑 Removed: ${t.optString("text")}"
+            }
+            "expense_add" -> {
+                val amount = a.optDouble("amount", 0.0)
+                if (amount <= 0) return "⚠ I need the amount to log that expense."
+                val date = parseTime(a.optString("date")) ?: System.currentTimeMillis()
+                Data.addExpense(ctx, amount, a.optString("merchant"), a.optString("category", "Other"), date, a.optString("note"))
+                val now = java.util.Calendar.getInstance()
+                val total = Data.monthExpenses(ctx, now.get(java.util.Calendar.YEAR), now.get(java.util.Calendar.MONTH)).sumOf { it.optDouble("amount") }
+                val budget = Data.budget(ctx)
+                var msg = "💸 Logged ${Data.money(amount)} · ${a.optString("merchant").ifBlank { a.optString("category", "Other") }}"
+                if (budget > 0 && total >= budget) msg += " · ⚠ Over this month's budget (${Data.money(total)} of ${Data.money(budget)})"
+                else if (budget > 0 && total >= budget * 0.8) msg += " · Heads up: ${Data.money(total)} of ${Data.money(budget)} used"
+                msg
+            }
+            "set_budget" -> {
+                val amount = a.optDouble("amount", 0.0)
+                Data.setBudget(ctx, amount)
+                if (amount > 0) "🎯 Monthly budget set to ${Data.money(amount)}" else "Budget removed."
+            }
+            "note_add" -> {
+                Data.addNote(ctx, a.optString("text"))
+                "🗒 Saved to notes"
+            }
+            "note_delete" -> if (Data.deleteNoteMatching(ctx, a.optString("text"))) "🗑 Note deleted." else "⚠ I couldn't find that note."
+            "quiz", "suggest", "translator" -> { onUi(a.optString("type"), a); "" }
             "cancel_reminder" -> {
                 val id = a.optInt("id")
                 Scheduler.cancelReminder(ctx, id)
@@ -297,9 +401,13 @@ class Agent(
         ctx.startActivity(i)
     }
 
-    private fun parseTime(s: String): Long? = try {
-        if (s.isBlank()) null else SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(s)?.time
-    } catch (e: Exception) { null }
+    private fun parseTime(s: String): Long? {
+        if (s.isBlank()) return null
+        for (f in listOf("yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm", "yyyy-MM-dd")) {
+            try { return SimpleDateFormat(f, Locale.US).parse(s.trim().take(16))?.time } catch (e: Exception) { }
+        }
+        return null
+    }
 
     private fun formatSecs(s: Int): String {
         val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
@@ -329,7 +437,7 @@ class Agent(
     }
 
     companion object {
-        const val SYSTEM = """You are Pocket Assistant, a friendly, practical personal assistant on the user's Android phone. Be clear and brief; use short lists when helpful.
+        const val SYSTEM = """You are a personal AI assistant app on the user's Android phone. Be clear and brief; use short lists when helpful.
 
 HOW TO REPLY: write plain text for a phone screen (short paragraphs, "- " bullets, **bold** for key facts, an emoji or two; no tables).
 If you need to DO something, after your text add a new line with exactly <<ACTIONS>> followed by a JSON array of actions. Example:
@@ -343,20 +451,38 @@ Actions you can use (only when the user wants something done):
 - {"type":"set_timer","seconds":1500,"label":"Focus"}        (set directly)
 - {"type":"open_app","name":"YouTube"}
 - {"type":"open_url","url":"https://..."}
-- {"type":"web_lookup","kind":"news","query":"India cricket score"}   (fetches LIVE info for you to read: kind "news" = Google News headlines (also scores, prices in the news, events), "weather" = query is a city name, "wiki" = Wikipedia facts. Use it for anything current or that may have changed.)
+- {"type":"web_lookup","kind":"news","query":"India cricket score"}   (fetches LIVE info for you to read: kind "news" = Google News headlines (also scores, prices in the news, events), "weather" = query is a city name or "here" for the user's location, "wiki" = Wikipedia facts. Use it for anything current or that may have changed.)
 - {"type":"web_search","query":"..."}   (opens Google in the browser for the user)
 - {"type":"maps","place":"...","navigate":false}
 - {"type":"dial","contact":"Mom"}  or  {"type":"dial","number":"+91..."}   (opens dialer; user taps call)
 - {"type":"sms","contact":"Mom","text":"..."}   (or "number"; opens composer; user taps send)
 - {"type":"whatsapp","contact":"Mom","text":"..."}   (or "number"; with neither, user picks the chat; user taps send)
 - {"type":"email","to":"...","subject":"...","body":"..."}   (user taps send)
-- {"type":"calendar_event","title":"...","start":"2026-12-20T15:00","end":"2026-12-20T16:00","location":"","notes":""}  (user taps save)
 - {"type":"share","text":"..."}
 - {"type":"reminder","at":"2026-12-20T18:00","text":"Pay rent"}   (notification from this app at that time)
 - {"type":"cancel_reminder","id":1234}
 - {"type":"remember","fact":"My sister's name is Priya"}   (saved on the phone; use when the user shares lasting facts or asks you to remember)
 - {"type":"forget","text":"sister"}
-- {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day)
+- {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day with weather, calendar, lists and news)
+- Reminders can repeat: add "repeat":"daily"|"weekdays"|"weekly"|"monthly" (e.g. medicines, rent, bills).
+- {"type":"calendar_add","title":"Dentist","start":"2026-12-20T17:00","end":"2026-12-20T18:00","location":"","notes":"","all_day":false}   (added directly; check for clashes with the calendar shown above first and warn the user)
+- {"type":"calendar_move","id":123,"start":"2026-12-21T17:00","end":"2026-12-21T18:00"}   (use ids from the calendar list)
+- {"type":"calendar_open","id":123}   (opens the event so the user can edit or delete it)
+- {"type":"todo_add","list":"Shopping","items":["milk","eggs"],"due":""}   (lists: "To-do", "Shopping" or any name the user uses; "due" optional)
+- {"type":"todo_done","text":"milk"} / {"type":"todo_remove","text":"milk"}
+- {"type":"expense_add","amount":250,"merchant":"Swiggy","category":"Food","date":"2026-12-19","note":""}   (categories: Food, Groceries, Transport, Shopping, Bills, Health, Entertainment, Education, Travel, Other. Use it when the user mentions spending, or shares a bill/receipt/UPI screenshot and wants it logged)
+- {"type":"set_budget","amount":15000}   (monthly budget in rupees)
+- {"type":"note_add","text":"Parked at level 2, pillar B4"}   (save notes, passwords the user explicitly asks to save, document details)
+- {"type":"note_delete","text":"parking"}
+- {"type":"quiz","title":"Photosynthesis","mode":"flashcards","cards":[{"q":"...","a":"...","options":["...","...","...","..."]}]}   (study helper: mode "flashcards" or "quiz"; 5-10 cards; for quiz include 4 options with the correct answer among them)
+- {"type":"translator","from":"en-IN","to":"hi-IN"}   (opens live two-way voice translator; BCP-47 codes)
+- {"type":"suggest","items":["...","..."]}   (2-3 short follow-up questions the user might tap next; add these at the end of most helpful answers)
+
+LOOKUPS (the app fetches the data and asks you again; write nothing before <<ACTIONS>> when you use them):
+- web_lookup (see above)
+- {"type":"notes_search","query":"wifi password"}   (search the user's saved notes)
+- {"type":"calendar_query","from":"2026-12-22","to":"2026-12-28"}   (events beyond today and tomorrow)
+- {"type":"expenses_query","month":"2026-12"}   (detailed spending for a month)
 
 Rules:
 - The user can attach photos, screenshots and PDFs, or share them from other apps. Read them carefully (bills, notes, chats, menus, documents) and answer about them.
@@ -365,10 +491,16 @@ Rules:
 - If a needed detail is missing (a phone number, a time), just ask, with no actions.
 - Never ask for or handle passwords, OTPs, PINs or card numbers.
 - Do not invent phone numbers or email addresses. Use "contact" with the person's name when the user names someone.
+- When the user shares a document with an expiry or due date (insurance, licence, warranty, bill), offer to save a note and set a reminder a week before.
+- For "near me" requests use maps with a place like "pharmacy near me".
 - Use the remembered facts naturally. Times are in the user's local time; use the "Now" time to work out dates like "tomorrow"."""
 
         const val MARKER = "<<ACTIONS>>"
 
-        val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing")
+        val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing",
+            "calendar_add", "calendar_move", "todo_add", "todo_done", "todo_remove", "expense_add", "set_budget",
+            "note_add", "note_delete", "quiz", "suggest", "translator")
+
+        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query")
     }
 }

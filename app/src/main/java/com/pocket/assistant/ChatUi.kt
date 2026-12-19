@@ -84,6 +84,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -144,6 +145,8 @@ private val StopIcon by lazy { vector("stop", "M7,7h10v10H7z") }
 private val AttachIcon by lazy { vector("attach", "M16.5,6v11.5c0,2.21 -1.79,4 -4,4s-4,-1.79 -4,-4V5c0,-1.38 1.12,-2.5 2.5,-2.5s2.5,1.12 2.5,2.5v10.5c0,0.55 -0.45,1 -1,1s-1,-0.45 -1,-1V6H10v9.5c0,1.38 1.12,2.5 2.5,2.5s2.5,-1.12 2.5,-2.5V5c0,-2.21 -1.79,-4 -4,-4S7,2.79 7,5v12.5c0,3.04 2.46,5.5 5.5,5.5s5.5,-2.46 5.5,-5.5V6h-1.5z") }
 private val CopyIcon by lazy { vector("copy", "M16,1L4,1c-1.1,0 -2,0.9 -2,2v14h2L4,3h12L16,1zM19,5L8,5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h11c1.1,0 2,-0.9 2,-2L21,7c0,-1.1 -0.9,-2 -2,-2zM19,21L8,21L8,7h11v14z") }
 private val SpeakerIcon by lazy { vector("speaker", "M3,9v6h4l5,5L12,4L7,9L3,9zM16.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02zM14,3.23v2.06c2.89,0.86 5,3.54 5,6.71s-2.11,5.85 -5,6.71v2.06c4.01,-0.91 7,-4.49 7,-8.77s-2.99,-7.86 -7,-8.77z") }
+private val GridIcon by lazy { vector("grid", "M4,4h4v4H4zM10,4h4v4h-4zM16,4h4v4h-4zM4,10h4v4H4zM10,10h4v4h-4zM16,10h4v4h-4zM4,16h4v4H4zM10,16h4v4h-4zM16,16h4v4h-4z") }
+private val EditIcon by lazy { vector("edit", "M3,17.25V21h3.75L17.81,9.94l-3.75,-3.75L3,17.25zM20.71,7.04c0.39,-0.39 0.39,-1.02 0,-1.41l-2.34,-2.34c-0.39,-0.39 -1.02,-0.39 -1.41,0l-1.83,1.83 3.75,3.75 1.83,-1.83z") }
 private val WaveIcon by lazy { vector("wave", "M7,18h2V6H7v12zM11,22h2V2h-2v20zM3,14h2v-4H3v4zM15,18h2V6h-2v12zM19,10v4h2v-4h-2z") }
 
 // ---------------------------------------------------------------- Theme
@@ -152,8 +155,8 @@ private val Indigo = Color(0xFF5B5BF7)
 private val Violet = Color(0xFF9B4DFF)
 
 @Composable
-fun PocketTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
+fun PocketTheme(pref: String = "system", content: @Composable () -> Unit) {
+    val dark = when (pref) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
     val ctx = LocalContext.current
     val scheme = when {
         Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
@@ -179,22 +182,28 @@ fun PocketTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun PocketApp(vm: MainActivity) {
-    PocketTheme {
+    PocketTheme(vm.theme) {
         val cs = MaterialTheme.colorScheme
-        Box(Modifier.fillMaxSize().background(cs.background)) {
-            AuroraBackground()
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-                TopBar(vm)
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (vm.messages.isEmpty()) EmptyState(vm) else ChatList(vm)
+        if (vm.locked) {
+            LockScreen(vm)
+        } else {
+            Box(Modifier.fillMaxSize().background(cs.background)) {
+                AuroraBackground()
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+                    TopBar(vm)
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        if (vm.messages.isEmpty()) EmptyState(vm) else ChatList(vm)
+                    }
+                    BottomArea(vm)
                 }
-                BottomArea(vm)
+                AnimatedVisibility(visible = vm.voice != VoiceState.Off, enter = fadeIn(tween(250)), exit = fadeOut(tween(250))) {
+                    VoiceOverlay(vm)
+                }
+                AnimatedVisibility(visible = vm.translatorOpen, enter = fadeIn(), exit = fadeOut()) { TranslatorOverlay(vm) }
+                vm.quiz?.let { q -> QuizOverlay(vm, q) }
             }
-            AnimatedVisibility(visible = vm.voice != VoiceState.Off, enter = fadeIn(tween(250)), exit = fadeOut(tween(250))) {
-                VoiceOverlay(vm)
-            }
+            Sheets(vm)
         }
-        Sheets(vm)
     }
 }
 
@@ -250,7 +259,7 @@ private fun TopBar(vm: MainActivity) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Orb(36.dp, vm.busy)
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Text("Pocket", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = cs.onBackground)
+            Text(vm.assistantName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = cs.onBackground, maxLines = 1)
             val line = when {
                 vm.busy -> vm.status
                 vm.voice != VoiceState.Off -> "Voice chat"
@@ -262,11 +271,16 @@ private fun TopBar(vm: MainActivity) {
         }
         SpeedPill(vm)
         IconButton(onClick = { vm.startVoice() }) { Icon(WaveIcon, "Voice chat", tint = cs.primary) }
+        IconButton(onClick = { vm.showHub = true }) { Icon(GridIcon, "Hub", tint = cs.onSurfaceVariant) }
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Menu", tint = cs.onSurfaceVariant) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Settings") }, leadingIcon = { Icon(Icons.Default.Settings, null) },
                     onClick = { menu = false; vm.showSettings = true })
+                DropdownMenuItem(text = { Text("Chat history") }, leadingIcon = { Text("🕘") },
+                    onClick = { menu = false; vm.showChats = true })
+                DropdownMenuItem(text = { Text("Live translator") }, leadingIcon = { Text("🌐") },
+                    onClick = { menu = false; vm.translatorOpen = true })
                 DropdownMenuItem(text = { Text("Memory") }, leadingIcon = { Text("🧠") },
                     onClick = { menu = false; vm.loadMemory(); vm.showMemory = true })
                 DropdownMenuItem(text = { Text("Read replies aloud") }, leadingIcon = { Icon(SpeakerIcon, null) },
@@ -298,12 +312,12 @@ private fun SpeedPill(vm: MainActivity) {
 // ---------------------------------------------------------------- Empty state
 
 private val SUGGESTIONS = listOf(
-    "🌦" to "What's the weather in Mumbai today?",
-    "📰" to "Top 5 news headlines today",
-    "🔔" to "Remind me at 6 pm to call Mom",
-    "🗓" to "Help me plan my day",
-    "✍️" to "Write a sweet birthday wish for my friend",
-    "💡" to "Explain how UPI payments work, simply"
+    "🗓" to "What's on my calendar today?",
+    "🌦" to "What's the weather here today?",
+    "🛒" to "Add milk, eggs and bread to my shopping list",
+    "💸" to "How much have I spent this month?",
+    "🔁" to "Remind me every day at 9 pm to take my medicine",
+    "📰" to "Top 5 news headlines today"
 )
 
 @Composable
@@ -320,7 +334,7 @@ private fun EmptyState(vm: MainActivity) {
         Spacer(Modifier.height(22.dp))
         Text("$greet 👋", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = cs.onBackground)
         Spacer(Modifier.height(6.dp))
-        Text("How can I help you today?", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+        Text("I'm ${vm.assistantName}. How can I help today?", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
         Spacer(Modifier.height(24.dp))
         SUGGESTIONS.chunked(2).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -443,6 +457,16 @@ private fun AssistantBubble(vm: MainActivity, m: Msg, isLast: Boolean) {
                     Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("⚠ $e", Modifier.weight(1f, fill = false), color = cs.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
                         if (isLast) TextButton(onClick = { vm.retry(m) }) { Text("Retry") }
+                    }
+                }
+            }
+            if (isLast && !m.streaming && m.suggestions.isNotEmpty()) {
+                FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    m.suggestions.forEach { q ->
+                        Surface(onClick = { vm.send(q, q) }, shape = RoundedCornerShape(50), color = Color.Transparent,
+                            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.6f))) {
+                            Text("↳ $q", Modifier.padding(horizontal = 12.dp, vertical = 7.dp), style = MaterialTheme.typography.labelLarge, color = cs.primary)
+                        }
                     }
                 }
             }
@@ -764,6 +788,17 @@ private fun Sheets(vm: MainActivity) {
         ModalBottomSheet(onDismissRequest = { vm.sheetFor = null }) { MessageSheet(vm, m) }
     }
     vm.editAgent?.let { idx -> AgentDialog(vm, idx) }
+    if (vm.showHub) ModalBottomSheet(onDismissRequest = { vm.showHub = false }) { HubSheet(vm) }
+    FullSheet(vm.showLists, { vm.showLists = false }) { ListsSheet(vm) }
+    FullSheet(vm.showExpenses, { vm.showExpenses = false }) { ExpensesSheet(vm) }
+    FullSheet(vm.showNotes, { vm.showNotes = false }) { NotesSheet(vm) }
+    FullSheet(vm.showToday, { vm.showToday = false }) { TodaySheet(vm) }
+    FullSheet(vm.showChats, { vm.showChats = false }) { ChatsSheet(vm) }
+}
+
+@Composable
+private fun FullSheet(open: Boolean, close: () -> Unit, body: @Composable () -> Unit) {
+    if (open) ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { body() }
 }
 
 @Composable
@@ -804,8 +839,63 @@ private fun SettingsSheet(vm: MainActivity) {
     var model by remember { mutableStateOf(Prefs.model(vm)) }
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
     var finding by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf(Data.assistantName(vm)) }
+    var persona by remember { mutableStateOf(Data.personality(vm)) }
+    var address by remember { mutableStateOf(Data.addressAs(vm)) }
+    var about by remember { mutableStateOf(Data.about(vm)) }
+    var lang by remember { mutableStateOf(Data.language(vm)) }
+    var voiceCode by remember { mutableStateOf(Data.voice(vm)) }
+    var rate by remember { mutableStateOf(Data.speechRate(vm)) }
+    var themeChoice by remember { mutableStateOf(vm.theme) }
+    var lockOn by remember { mutableStateOf(Data.lockOn(vm)) }
     Column(Modifier.padding(horizontal = 20.dp).verticalScroll(rememberScrollState())) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+
+        SectionLabel("Your assistant")
+        OutlinedTextField(value = name, onValueChange = { name = it.take(24) }, label = { Text("Assistant's name") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+        Spacer(Modifier.height(8.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("friendly" to "😊 Friendly", "butler" to "🎩 Butler (witty, proactive)", "concise" to "⚡ Concise", "fun" to "🎉 Fun").forEach { (k, l) ->
+                FilterChip(selected = persona == k, onClick = { persona = k }, label = { Text(l) })
+            }
+        }
+        OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("Call me… (e.g. your name, Sir, Boss)") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(value = about, onValueChange = { about = it }, label = { Text("About me & how to reply") },
+            placeholder = { Text("e.g. I'm a student in Pune, vegetarian. Keep answers short.") }, minLines = 2,
+            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+
+        SectionLabel("Language")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("auto" to "Auto", "en" to "English", "hi" to "हिन्दी", "hinglish" to "Hinglish").forEach { (k, l) ->
+                FilterChip(selected = lang == k, onClick = { lang = k; if (k == "hi") voiceCode = "hi-IN" }, label = { Text(l) })
+            }
+        }
+
+        SectionLabel("Voice")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("en-IN" to "Indian English", "en-GB" to "British", "en-US" to "American", "hi-IN" to "Hindi").forEach { (k, l) ->
+                FilterChip(selected = voiceCode == k, onClick = { voiceCode = k }, label = { Text(l) })
+            }
+        }
+        Text("Speaking speed: ${"%.1f".format(rate)}×", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+        Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.6f, steps = 9)
+
+        SectionLabel("Appearance & privacy")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("system" to "Match phone", "light" to "Light", "dark" to "Dark").forEach { (k, l) ->
+                FilterChip(selected = themeChoice == k, onClick = { themeChoice = k }, label = { Text(l) })
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("🔒 App lock")
+                Text("Fingerprint or screen lock to open", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            }
+            Switch(checked = lockOn, onCheckedChange = { on -> vm.setLock(on); lockOn = Data.lockOn(vm) })
+        }
 
         SectionLabel("Gemini API key (free)")
         OutlinedTextField(
@@ -850,13 +940,17 @@ private fun SettingsSheet(vm: MainActivity) {
 
         SectionLabel("Permissions")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { vm.requestBasicPermissions() }) { Text("Contacts & alerts") }
+            OutlinedButton(onClick = { vm.requestBasicPermissions() }) { Text("Allow all") }
             OutlinedButton(onClick = { vm.openAppSettings() }) { Text("App settings") }
         }
 
         Spacer(Modifier.height(22.dp))
         Button(
-            onClick = { vm.saveSettings(key, model); vm.showSettings = false; vm.toast("Saved ✅") },
+            onClick = {
+                vm.saveSettings(key, model)
+                vm.savePersonal(about, name, persona, address, voiceCode, rate, lang, themeChoice)
+                vm.showSettings = false; vm.toast("Saved ✅")
+            },
             modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)
         ) { Text("Save") }
         Spacer(Modifier.height(28.dp))
@@ -893,6 +987,7 @@ private fun MessageSheet(vm: MainActivity, m: Msg) {
         SheetItem(Icons.Default.Share, "Share") { vm.share(m.text); vm.sheetFor = null }
         SheetItem(SpeakerIcon, "Read aloud") { vm.readAloud(m.text); vm.sheetFor = null }
         if (m.role == "assistant") SheetItem(Icons.Default.Refresh, "Try again") { vm.sheetFor = null; vm.retry(m) }
+        if (m.role == "user") SheetItem(EditIcon, "Edit and resend") { vm.sheetFor = null; vm.editMessage(m) }
     }
 }
 

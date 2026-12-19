@@ -51,11 +51,22 @@ object Web {
         return sb.toString()
     }
 
+    /** Set by the app: the phone's approximate location, used when the place is "here". */
+    @Volatile var here: Triple<Double, Double, String>? = null
+
     private fun weather(place: String): String {
-        val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name=${Uri.encode(place)}&count=1&language=en"))
+        val p = place.trim().lowercase()
+        val h = here
+        if (h != null && (p.isEmpty() || p in setOf("here", "my location", "current location", "near me", "my city"))) {
+            return weatherAt(h.first, h.second, h.third.ifBlank { "your location" })
+        }
+        val geo = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name=${Uri.encode(place.substringBefore(","))}&count=1&language=en"))
         val r = geo.optJSONArray("results")?.optJSONObject(0) ?: return "Couldn't find a place called \"$place\"."
-        val lat = r.optDouble("latitude"); val lon = r.optDouble("longitude")
         val name = listOf(r.optString("name"), r.optString("admin1"), r.optString("country")).filter { it.isNotBlank() }.joinToString(", ")
+        return weatherAt(r.optDouble("latitude"), r.optDouble("longitude"), name)
+    }
+
+    fun weatherAt(lat: Double, lon: Double, name: String): String {
         val w = JSONObject(get(
             "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m" +

@@ -17,7 +17,10 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,13 +41,17 @@ class Msg(val id: Long, val role: String, initial: String, val files: List<Attac
     var streaming by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     val chips = mutableStateListOf<String>()
+    val suggestions = mutableStateListOf<String>()
 }
+
+/** One line in the live translator: who spoke, what they said, and the translation. */
+class TrLine(val side: Int, val original: String, val translated: String)
 
 class AgentDef(val name: String, val task: String)
 
 enum class VoiceState { Off, Listening, Thinking, Speaking }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     // ---------- Screen state (Compose redraws automatically when these change) ----------
     val messages = mutableStateListOf<Msg>()
@@ -69,6 +76,28 @@ class MainActivity : ComponentActivity() {
     var sheetFor by mutableStateOf<Msg?>(null)
     var editAgent by mutableStateOf<Int?>(null)   // -1 = new agent
 
+    // Hub screens
+    var showHub by mutableStateOf(false)
+    var showLists by mutableStateOf(false)
+    var showExpenses by mutableStateOf(false)
+    var showNotes by mutableStateOf(false)
+    var showToday by mutableStateOf(false)
+    var showChats by mutableStateOf(false)
+    var dataTick by mutableIntStateOf(0)          // bump to refresh lists, expenses, notes
+    var theme by mutableStateOf("system")
+    var assistantName by mutableStateOf("Pocket")
+    var locked by mutableStateOf(false)
+    var quiz by mutableStateOf<JSONObject?>(null)
+
+    // Live translator
+    var translatorOpen by mutableStateOf(false)
+    var trFrom by mutableStateOf("en-IN")
+    var trTo by mutableStateOf("hi-IN")
+    var trListening by mutableStateOf<Int?>(null)
+    var trBusy by mutableStateOf(false)
+    val trLines = mutableStateListOf<TrLine>()
+    private var backgroundAt = 0L
+
     private val ui = Handler(Looper.getMainLooper())
     private var agent: Agent? = null
     private var nextId = System.currentTimeMillis()
@@ -83,7 +112,8 @@ class MainActivity : ComponentActivity() {
     private val pickDocs = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> loadFiles(uris) }
     private val takePic = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> if (ok) loadFiles(listOf(captureUri)) }
     private val askPerms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        if (result.values.any { !it }) toast("Some permissions weren't allowed. You can change this in ⋮ → Settings.")
+        if (result.values.any { !it }) toast("Some permissions weren't allowed. You can change this in Settings.")
+        refreshLocation(); dataTick++
         afterPermission?.let { cb -> afterPermission = null; if (result[Manifest.permission.RECORD_AUDIO] != false) cb() }
     }
     private val speechFallback = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
@@ -97,18 +127,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         fast = Prefs.fast(this)
         speakReplies = Store.speak(this)
+        theme = Data.theme(this)
+        assistantName = Data.assistantName(this)
+        locked = Data.lockOn(this)
         loadAgents(); loadMemory(); restoreChat()
 
         engine = VoiceEngine(this,
             onPartial = { t -> transcript = t; if (dictating) input = t },
-            onFinal = { t -> onHeard(t) },
+            onFinal = { t -> if (trListening != null) translateHeard(t) else onHeard(t) },
             onLevel = { l -> level = l },
-            onError = { code -> onVoiceError(code) })
+            onError = { code -> if (trListening != null) { trListening = null } else onVoiceError(code) })
         setupTts()
         Notify.ensureChannel(this)
         Scheduler.restoreAll(this)
 
         setContent { PocketApp(this) }
+        refreshLocation()
 
         if (Prefs.apiKey(this).isBlank()) showSettings = true
         if (!Store.askedPermissions(this)) { Store.setAskedPermissions(this); requestBasicPermissions() }
@@ -119,6 +153,21 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (Data.lockOn(this) && backgroundAt > 0 && System.currentTimeMillis() - backgroundAt > 60_000) locked = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (locked) ui.postDelayed({ unlock() }, 250)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        backgroundAt = System.currentTimeMillis()
     }
 
     override fun onDestroy() {
@@ -197,9 +246,25 @@ class MainActivity : ComponentActivity() {
             onText = { t -> ui.post { reply.text = t } },
             onAction = { r -> ui.post { reply.chips.add(r) } },
             onStatus = { s -> ui.post { status = s } },
-            onDone = { err -> ui.post { finish(reply, err) } })
+            onDone = { err -> ui.post { finish(reply, err) } },
+            onUi = { type, data -> ui.post { handleUi(type, data, reply) } })
         agent = a
         a.run(task, history, files)
+    }
+
+    private fun handleUi(type: String, data: JSONObject, reply: Msg) {
+        when (type) {
+            "quiz" -> if ((data.optJSONArray("cards")?.length() ?: 0) > 0) quiz = data
+            "suggest" -> data.optJSONArray("items")?.let { a ->
+                reply.suggestions.clear()
+                for (i in 0 until minOf(3, a.length())) a.optString(i).takeIf { it.isNotBlank() }?.let { reply.suggestions.add(it) }
+            }
+            "translator" -> {
+                data.optString("from").takeIf { it.isNotBlank() }?.let { trFrom = it }
+                data.optString("to").takeIf { it.isNotBlank() }?.let { trTo = it }
+                translatorOpen = true
+            }
+        }
     }
 
     private fun finish(reply: Msg, err: String?) {
@@ -209,6 +274,7 @@ class MainActivity : ComponentActivity() {
         busy = false
         status = "Ready"
         agent = null
+        dataTick++
         saveChat()
         val speakable = listOfNotNull(reply.text.takeIf { it.isNotBlank() }, err).joinToString(". ") +
             if (reply.chips.isEmpty()) "" else ". " + reply.chips.joinToString(". ")
@@ -229,11 +295,44 @@ class MainActivity : ComponentActivity() {
         send(user.text, user.task, user.files)
     }
 
+    /** Starts a new chat; the current one is kept in Chat history. */
     fun clearChat() {
         stop()
+        archiveCurrent()
         messages.clear()
         saveChat()
         tts?.stop()
+    }
+
+    private fun archiveCurrent() {
+        if (messages.none { it.role == "user" }) return
+        val title = messages.first { it.role == "user" }.text.lineSequence().first().take(48)
+        Data.archiveChat(this, title, chatJson())
+    }
+
+    fun openChat(c: JSONObject) {
+        stop()
+        archiveCurrent()
+        messages.clear()
+        loadChatJson(c.optJSONArray("msgs") ?: JSONArray())
+        Data.removeChat(this, c.optLong("id"))
+        saveChat()
+        showChats = false
+        dataTick++
+    }
+
+    fun deleteChat(id: Long) { Data.removeChat(this, id); dataTick++ }
+
+    /** Edit a message you sent: it and everything after it are removed, and the text goes back in the box. */
+    fun editMessage(m: Msg) {
+        if (busy) return
+        val idx = messages.indexOf(m)
+        if (idx < 0) return
+        while (messages.size > idx) messages.removeAt(messages.size - 1)
+        input = m.task
+        pending.clear(); pending.addAll(m.files)
+        saveChat()
+        focusTick++
     }
 
     // ---------- Attachments ----------
@@ -250,7 +349,10 @@ class MainActivity : ComponentActivity() {
             for (u in uris) {
                 try {
                     val a = Files.load(applicationContext, u)
-                    ui.post { if (pending.size < 5) pending.add(a) }
+                    ui.post {
+                        if (pending.size < 5) pending.add(a)
+                        pendingPrompt?.let { pr -> pendingPrompt = null; sendWithAttachments(if (pr.startsWith("Log")) "🧾 Log this bill" else "📚 Make flashcards", pr) }
+                    }
                 } catch (e: Exception) {
                     ui.post { toast(e.message ?: "Couldn't open that file.") }
                 }
@@ -273,7 +375,7 @@ class MainActivity : ComponentActivity() {
         withMic {
             dictating = true
             transcript = ""
-            if (engine.available) engine.start() else fallbackListen()
+            if (engine.available) engine.start(Data.speechLocale(this)) else fallbackListen()
         }
     }
 
@@ -284,7 +386,7 @@ class MainActivity : ComponentActivity() {
             voice = VoiceState.Listening
             transcript = ""
             tts?.stop(); speaking = 0
-            if (engine.available) engine.start() else fallbackListen()
+            if (engine.available) engine.start(Data.speechLocale(this)) else fallbackListen()
         }
     }
 
@@ -308,7 +410,7 @@ class MainActivity : ComponentActivity() {
         if (voice == VoiceState.Off) return
         voice = VoiceState.Listening
         transcript = ""
-        ui.postDelayed({ if (voice == VoiceState.Listening) { if (engine.available) engine.start() else fallbackListen() } }, 250)
+        ui.postDelayed({ if (voice == VoiceState.Listening) { if (engine.available) engine.start(Data.speechLocale(this)) else fallbackListen() } }, 250)
     }
 
     private fun fallbackListen() {
@@ -357,7 +459,7 @@ class MainActivity : ComponentActivity() {
     private fun setupTts() {
         tts = TextToSpeech(this) { st ->
             if (st == TextToSpeech.SUCCESS) {
-                tts?.setLanguage(Locale("en", "IN"))
+                applyVoice()
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) { ui.post { spoke() } }
@@ -367,6 +469,12 @@ class MainActivity : ComponentActivity() {
                 ttsReady = true
             }
         }
+    }
+
+    fun applyVoice() {
+        val v = Data.voice(this).split("-")
+        tts?.setLanguage(Locale(v[0], v.getOrElse(1) { "IN" }))
+        tts?.setSpeechRate(Data.speechRate(this))
     }
 
     private fun spoke() {
@@ -455,10 +563,13 @@ class MainActivity : ComponentActivity() {
     }
 
     fun requestBasicPermissions() {
-        val wanted = mutableListOf(Manifest.permission.READ_CONTACTS)
+        val wanted = mutableListOf(
+            Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) { toast("Contacts and notifications are already allowed ✅"); return }
+        if (missing.isEmpty()) { toast("All permissions are already allowed ✅"); return }
         askPerms.launch(missing.toTypedArray())
     }
 
@@ -475,6 +586,10 @@ class MainActivity : ComponentActivity() {
     // ---------- Saving the chat between sessions ----------
 
     private fun saveChat() {
+        getSharedPreferences("pocket", MODE_PRIVATE).edit().putString("chat_v2", chatJson().toString()).apply()
+    }
+
+    private fun chatJson(): JSONArray {
         val arr = JSONArray()
         for (m in messages.takeLast(60)) {
             if (m.streaming) continue
@@ -486,12 +601,15 @@ class MainActivity : ComponentActivity() {
                 .put("e", m.error ?: "")
                 .put("c", JSONArray(m.chips.toList())))
         }
-        getSharedPreferences("pocket", MODE_PRIVATE).edit().putString("chat_v2", arr.toString()).apply()
+        return arr
     }
 
     private fun restoreChat() {
+        try { loadChatJson(JSONArray(getSharedPreferences("pocket", MODE_PRIVATE).getString("chat_v2", "[]"))) } catch (e: Exception) { }
+    }
+
+    private fun loadChatJson(arr: JSONArray) {
         try {
-            val arr = JSONArray(getSharedPreferences("pocket", MODE_PRIVATE).getString("chat_v2", "[]"))
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val m = Msg(nextId++, o.optString("r"), o.optString("t"), task = o.optString("k").ifBlank { o.optString("t") })
@@ -502,7 +620,133 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) { }
     }
 
+    // ---------- Lock ----------
+
+    fun lockAvailable(): Boolean = BiometricManager.from(this)
+        .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
+
+    fun unlock() {
+        if (!locked) return
+        if (!lockAvailable()) { locked = false; return }
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { locked = false }
+        })
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock $assistantName")
+            .setSubtitle("Your chats, notes and expenses are protected")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+            .build()
+        try { prompt.authenticate(info) } catch (e: Exception) { locked = false }
+    }
+
+    fun setLock(on: Boolean) {
+        if (on && !lockAvailable()) { toast("Set up a fingerprint or screen lock on your phone first."); return }
+        Data.setLock(this, on); dataTick++
+        toast(if (on) "App lock on 🔒" else "App lock off")
+    }
+
+    // ---------- Location ----------
+
+    fun refreshLocation() {
+        thread {
+            val city = Loc.refreshCity(applicationContext)
+            Loc.last(applicationContext)?.let { Web.here = Triple(it.latitude, it.longitude, city) }
+        }
+    }
+
+    // ---------- Lists, expenses, notes ----------
+
+    fun addTodo(list: String, text: String) { if (text.isNotBlank()) { Data.addTodo(this, list, text); dataTick++ } }
+    fun toggleTodo(id: Long, done: Boolean) { Data.setDone(this, id, done); dataTick++ }
+    fun removeTodo(id: Long) { Data.removeTodo(this, id); dataTick++ }
+    fun clearDone(list: String) { Data.clearDone(this, list); dataTick++ }
+
+    fun addExpense(amount: Double, merchant: String, category: String) {
+        if (amount <= 0) return
+        Data.addExpense(this, amount, merchant, category, System.currentTimeMillis()); dataTick++
+    }
+    fun removeExpense(id: Long) { Data.removeExpense(this, id); dataTick++ }
+    fun setBudget(amount: Double) { Data.setBudget(this, amount); dataTick++ }
+
+    /** Snap a bill: opens the camera, then asks the assistant to log it. */
+    fun scanBill() {
+        showExpenses = false
+        pendingPrompt = "Log this bill/receipt as an expense (amount, merchant, category, date)."
+        takePhoto()
+    }
+    private var pendingPrompt: String? = null
+
+    fun addNote(text: String) { if (text.isNotBlank()) { Data.addNote(this, text); dataTick++ } }
+    fun removeNote(id: Long) { Data.removeNote(this, id); dataTick++ }
+
+    fun studyFromPhoto() {
+        showHub = false
+        pendingPrompt = "Make 8 flashcards (quiz mode with 4 options each) from these notes to help me study."
+        showAttach = true
+    }
+
+    // ---------- Live translator ----------
+
+    fun trSpeak(side: Int) {
+        if (trListening != null) { engine.stop(); return }
+        withMic {
+            trListening = side
+            if (engine.available) engine.start(if (side == 0) trFrom else trTo)
+            else { trListening = null; toast("Speech recognition isn't available on this phone.") }
+        }
+    }
+
+    private fun translateHeard(text: String) {
+        val side = trListening ?: return
+        trListening = null
+        val from = if (side == 0) trFrom else trTo
+        val to = if (side == 0) trTo else trFrom
+        trBusy = true
+        thread {
+            val out = try {
+                Gemini.generate(applicationContext,
+                    "You are a live interpreter. Translate the user's words from ${langName(from)} to ${langName(to)}. Reply with ONLY the translation, natural and spoken-style, in the native script.",
+                    JSONArray().put(Gemini.turn("user", text)), false, timeoutMs = 30_000)
+            } catch (e: Exception) { "⚠ " + (e.message ?: "Translation failed") }
+            ui.post {
+                trBusy = false
+                trLines.add(TrLine(side, text, out))
+                if (!out.startsWith("⚠") && ttsReady) {
+                    val p = to.split("-")
+                    tts?.setLanguage(Locale(p[0], p.getOrElse(1) { "" }))
+                    tts?.speak(out, TextToSpeech.QUEUE_FLUSH, null, "tr" + System.nanoTime())
+                }
+            }
+        }
+    }
+
+    fun closeTranslator() {
+        translatorOpen = false
+        trListening = null
+        engine.cancel()
+        applyVoice()
+    }
+
+    fun swapLanguages() { val f = trFrom; trFrom = trTo; trTo = f }
+
+    // ---------- Personalisation ----------
+
+    fun savePersonal(about: String, name: String, persona: String, address: String, voiceCode: String, rate: Float, lang: String, themeChoice: String) {
+        Data.setAbout(this, about); Data.setAssistantName(this, name); Data.setPersonality(this, persona)
+        Data.setAddressAs(this, address); Data.setVoice(this, voiceCode); Data.setSpeechRate(this, rate)
+        Data.setLanguage(this, lang); Data.setTheme(this, themeChoice)
+        theme = themeChoice; assistantName = Data.assistantName(this)
+        applyVoice()
+    }
+
     companion object {
+        val LANGUAGES = listOf(
+            "en-IN" to "English", "hi-IN" to "Hindi", "mr-IN" to "Marathi", "bn-IN" to "Bengali", "ta-IN" to "Tamil",
+            "te-IN" to "Telugu", "gu-IN" to "Gujarati", "kn-IN" to "Kannada", "ml-IN" to "Malayalam", "pa-IN" to "Punjabi",
+            "ur-IN" to "Urdu", "es-ES" to "Spanish", "fr-FR" to "French", "de-DE" to "German", "ar-SA" to "Arabic",
+            "zh-CN" to "Chinese", "ja-JP" to "Japanese", "ru-RU" to "Russian"
+        )
+        fun langName(code: String) = LANGUAGES.find { it.first == code }?.second ?: code
         const val ACTION_VOICE = "com.pocket.assistant.VOICE"
         const val ACTION_ASK = "com.pocket.assistant.ASK"
         val STOP_WORDS = listOf("stop", "bye", "goodbye", "exit", "end", "quit", "band karo", "bas", "that's all")

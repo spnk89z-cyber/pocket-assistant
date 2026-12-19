@@ -6,6 +6,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -55,12 +60,22 @@ object Store {
 
     // Reminders: {id, at (millis), text}
     fun reminders(ctx: Context): JSONArray = arr(ctx, "reminders")
-    fun addReminder(ctx: Context, at: Long, text: String): Int {
-        val id = (System.currentTimeMillis() % 900_000).toInt() + 1000
+    fun addReminder(ctx: Context, at: Long, text: String, repeat: String = ""): Int {
+        val id = (System.currentTimeMillis() % 900_000).toInt() + 1000 + (0..99).random()
         val a = reminders(ctx)
-        a.put(JSONObject().put("id", id).put("at", at).put("text", text))
+        a.put(JSONObject().put("id", id).put("at", at).put("text", text).put("repeat", repeat))
         put(ctx, "reminders", a)
         return id
+    }
+    fun reminder(ctx: Context, id: Int): JSONObject? {
+        val a = reminders(ctx)
+        for (i in 0 until a.length()) if (a.getJSONObject(i).optInt("id") == id) return a.getJSONObject(i)
+        return null
+    }
+    fun updateReminderTime(ctx: Context, id: Int, at: Long) {
+        val a = reminders(ctx)
+        for (i in 0 until a.length()) if (a.getJSONObject(i).optInt("id") == id) a.getJSONObject(i).put("at", at)
+        put(ctx, "reminders", a)
     }
     fun removeReminder(ctx: Context, id: Int): Boolean {
         val a = reminders(ctx); val out = JSONArray(); var found = false
@@ -102,6 +117,7 @@ object Store {
         for (i in 0 until rem.length()) {
             val r = rem.getJSONObject(i)
             sb.append("\n- id ${r.optInt("id")}: ${fmt.format(Date(r.optLong("at")))} - ${r.optString("text")}")
+            r.optString("repeat").takeIf { it.isNotBlank() }?.let { sb.append(" (repeats $it)") }
         }
         sb.append("\n\nDaily briefing: ")
         sb.append(if (briefingOn(ctx)) "ON at %d:%02d".format(briefingHour(ctx), briefingMinute(ctx)) else "OFF")
@@ -119,7 +135,7 @@ object Notify {
         }
     }
 
-    fun show(ctx: Context, id: Int, title: String, text: String) {
+    fun show(ctx: Context, id: Int, title: String, text: String, actions: List<Notification.Action> = emptyList()) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         ensureChannel(ctx)
@@ -134,6 +150,7 @@ object Notify {
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setAutoCancel(true)
             .setContentIntent(open)
+            .apply { actions.forEach { addAction(it) } }
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(id, n)
     }
@@ -196,39 +213,113 @@ object Scheduler {
     }
 
     const val ID_BRIEFING = BRIEFING_ID
+
+    /** Next time a repeating reminder should ring, or null if it doesn't repeat. */
+    fun nextTime(at: Long, repeat: String): Long? {
+        val c = Calendar.getInstance().apply { timeInMillis = at }
+        val now = System.currentTimeMillis()
+        when (repeat) {
+            "daily" -> do c.add(Calendar.DAY_OF_YEAR, 1) while (c.timeInMillis <= now)
+            "weekly" -> do c.add(Calendar.DAY_OF_YEAR, 7) while (c.timeInMillis <= now)
+            "monthly" -> do c.add(Calendar.MONTH, 1) while (c.timeInMillis <= now)
+            "weekdays" -> do {
+                c.add(Calendar.DAY_OF_YEAR, 1)
+            } while (c.timeInMillis <= now || c.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY || c.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY)
+            else -> return null
+        }
+        return c.timeInMillis
+    }
 }
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val id = intent.getIntExtra("id", 0)
         val text = intent.getStringExtra("text") ?: "Reminder"
-        Notify.show(ctx, id, "⏰ Reminder", text)
-        Store.removeReminder(ctx, id)
+        val r = Store.reminder(ctx, id)
+        val repeat = r?.optString("repeat") ?: ""
+        Notify.show(ctx, id, "⏰ Reminder", text, listOf(
+            action(ctx, id, text, "snooze", "Snooze 10 min"),
+            action(ctx, id, text, "done", "Done ✓")
+        ))
+        val next = Scheduler.nextTime(r?.optLong("at") ?: System.currentTimeMillis(), repeat)
+        if (next != null) {
+            Store.updateReminderTime(ctx, id, next)
+            Scheduler.scheduleReminder(ctx, id, next, text)
+        } else Store.removeReminder(ctx, id)
+    }
+
+    private fun action(ctx: Context, id: Int, text: String, what: String, label: String): Notification.Action {
+        val i = Intent(ctx, ReminderActionReceiver::class.java).setAction(what).putExtra("id", id).putExtra("text", text)
+        val pi = PendingIntent.getBroadcast(ctx, id * 10 + (if (what == "snooze") 1 else 2), i,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(ctx, android.R.drawable.ic_popup_reminder), label, pi).build()
+    }
+}
+
+/** Snooze or Done, tapped on a reminder notification. */
+class ReminderActionReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val id = intent.getIntExtra("id", 0)
+        val text = intent.getStringExtra("text") ?: "Reminder"
+        ctx.getSystemService(NotificationManager::class.java).cancel(id)
+        if (intent.action == "snooze") {
+            val newId = Store.addReminder(ctx, System.currentTimeMillis() + 10 * 60_000, text)
+            Scheduler.scheduleReminder(ctx, newId, System.currentTimeMillis() + 10 * 60_000, text)
+        }
     }
 }
 
 class BriefingReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        val pending = goAsync()
-        val app = ctx.applicationContext
+        val js = ctx.getSystemService(JobScheduler::class.java)
+        js.schedule(
+            JobInfo.Builder(4242, ComponentName(ctx, BriefingJob::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setOverrideDeadline(15 * 60_000L)
+                .build()
+        )
+        Scheduler.scheduleBriefing(ctx)
+    }
+}
+
+/** Builds the morning briefing: weather, calendar, lists, reminders, spending and news. */
+class BriefingJob : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        val app = applicationContext
         thread {
             val today = SimpleDateFormat("EEEE d MMMM", Locale.ENGLISH).format(Date())
-            val text = try {
-                val prompt = "Today is $today.\n\n${Store.context(app)}\n\nWrite my morning briefing."
-                Gemini.generate(app, BRIEF_SYSTEM, JSONArray().put(Gemini.turn("user", prompt)), false, timeoutMs = 8_000)
-            } catch (e: Exception) {
-                val rem = Store.reminders(app)
-                if (rem.length() == 0) "Good morning! No reminders today. Open Pocket Assistant to plan your day."
-                else "Good morning! You have ${rem.length()} reminder(s) coming up. Open Pocket Assistant to see them."
+            val text = try { build(app, today) } catch (e: Exception) {
+                "Good morning! Open Pocket Assistant to plan your day."
             }
             Notify.show(app, Scheduler.ID_BRIEFING, "☀ Your briefing for $today", text)
-            Scheduler.scheduleBriefing(app)
-            pending.finish()
+            jobFinished(params, false)
+        }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters?) = false
+
+    private fun build(ctx: Context, today: String): String {
+        val city = Loc.refreshCity(ctx)
+        val loc = Loc.last(ctx)
+        val weather = try {
+            if (loc != null) Web.weatherAt(loc.latitude, loc.longitude, city.ifBlank { "your location" })
+            else if (city.isNotBlank()) Web.lookup("weather", city) else ""
+        } catch (e: Exception) { "" }
+        val (s, e) = Cal.dayRange(0)
+        val events = if (Cal.canRead(ctx)) Cal.describe(Cal.events(ctx, s, e)) else "(calendar not connected)"
+        val news = try { Web.lookup("news", "India top news today").lines().take(6).joinToString("\n") } catch (ex: Exception) { "" }
+        val prompt = "Today is $today.\n\nWEATHER:\n$weather\n\nTODAY'S CALENDAR:\n$events\n\n" +
+            "${Store.context(ctx)}\n\n${Data.context(ctx)}\n\nNEWS:\n$news\n\nWrite my morning briefing."
+        return try {
+            Gemini.generate(ctx, BRIEF_SYSTEM, JSONArray().put(Gemini.turn("user", prompt)), false, timeoutMs = 40_000)
+        } catch (ex: Exception) {
+            "Good morning! Today: ${events.lines().size} calendar item(s). Open Pocket Assistant for details."
         }
     }
 
     companion object {
-        const val BRIEF_SYSTEM = "You are Pocket Assistant. Write a warm, short morning briefing (under 90 words) as plain text with no markdown: a greeting, today's reminders with times, anything relevant from what the user asked you to remember, and one practical tip or encouraging line. Do not invent events."
+        const val BRIEF_SYSTEM = "You are Pocket Assistant. Write a warm, scannable morning briefing as plain text (no markdown symbols), under 120 words: greeting; weather in one line (temperature, rain chance, umbrella advice); today's calendar events with times; reminders and top pending to-dos; spending vs budget if set; 2-3 headline news items in a few words each; one encouraging line. Skip any section with no data. Never invent events."
     }
 }
 

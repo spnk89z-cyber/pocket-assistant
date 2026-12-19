@@ -11,8 +11,8 @@ android {
         applicationId = "com.pocket.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0"
+        versionCode = 8
+        versionName = "3.0"
     }
 
     buildTypes {
@@ -51,4 +51,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.fragment:fragment-ktx:1.8.3")
+    implementation("androidx.biometric:biometric:1.1.0")
 }
