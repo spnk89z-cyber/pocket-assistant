@@ -61,10 +61,12 @@ object Vault {
         return String(c.doFinal(Base64.decode(data, Base64.NO_WRAP)), Charsets.UTF_8)
     }
 
-    fun items(ctx: Context): List<JSONObject> = try {
+    fun items(ctx: Context): List<JSONObject> {
         val blob = p(ctx).getString("blob", null) ?: return emptyList()
-        val a = JSONArray(decrypt(blob)); (0 until a.length()).mapNotNull { a.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
-    } catch (e: Exception) { emptyList() }
+        return try {
+            val a = JSONArray(decrypt(blob)); (0 until a.length()).mapNotNull { a.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
+        } catch (e: Exception) { emptyList() }
+    }
 
     private fun saveAll(ctx: Context, l: List<JSONObject>) {
         p(ctx).edit().putString("blob", encrypt(JSONArray().also { a -> l.forEach { a.put(it) } }.toString())).apply()
