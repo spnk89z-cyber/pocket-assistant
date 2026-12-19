@@ -80,7 +80,8 @@ class Agent(
 
     // ---------- Actions ----------
 
-    private fun perform(a: JSONObject): String = try {
+    private fun perform(a: JSONObject): String {
+        return try {
         when (a.optString("type")) {
             "set_alarm" -> {
                 val i = Intent(AlarmClock.ACTION_SET_ALARM)
@@ -199,6 +200,7 @@ class Agent(
         }
     } catch (e: Exception) {
         "⚠ That didn't work on this phone (${e.javaClass.simpleName})."
+    }
     }
 
     private fun hasContacts() =
