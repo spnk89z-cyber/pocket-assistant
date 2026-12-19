@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chat bubble with a sparkle: Pocket Assistant's icon -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M34,34h40a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8H50l-11,9v-9h-5a8,8 0,0 1,-8 -8V42a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#7C3AED"
+        android:pathData="M54,42l3.2,7.8L65,53l-7.8,3.2L54,64l-3.2,-7.8L43,53l7.8,-3.2z" />
+    <path android:fillColor="#F59E0B"
+        android:pathData="M70,38l1.6,3.4L75,43l-3.4,1.6L70,48l-1.6,-3.4L65,43l3.4,-1.6z" />
+</vector>

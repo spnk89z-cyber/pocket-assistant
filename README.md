@@ -14,6 +14,10 @@ It does **not** use Accessibility. That means it can't read the screen or tap in
 
 Open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
 
+## Look and feel
+
+A custom icon, a gradient header, automatic dark mode, formatted replies with clickable links, an animated typing indicator, and chat history that's saved between sessions. Long-press any reply to copy, share or hear it. There's also a home-screen widget (long-press your home screen → Widgets → Pocket Assistant).
+
 ## AI features
 
 - 📎 **Photos and documents:** take or pick a photo, screenshot or PDF and ask about it, like bills, notes, homework or menus.

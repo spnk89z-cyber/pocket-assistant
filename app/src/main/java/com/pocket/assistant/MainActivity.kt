@@ -4,24 +4,32 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
+import android.text.method.LinkMovementMethod
+import android.text.util.Linkify
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.Button
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -34,72 +42,54 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
+    private lateinit var pal: Palette
     private lateinit var messages: LinearLayout
     private lateinit var scroller: ScrollView
     private lateinit var input: EditText
-    private lateinit var sendBtn: Button
+    private lateinit var sendBtn: TextView
     private lateinit var agentRow: LinearLayout
-    private lateinit var speakBtn: Button
-    private lateinit var voiceBtn: Button
+    private lateinit var speakBtn: TextView
+    private lateinit var voiceBtn: TextView
+    private lateinit var statusText: TextView
     private lateinit var attachBar: LinearLayout
     private lateinit var quickRow: LinearLayout
     private lateinit var quickScroll: HorizontalScrollView
 
-    private val chat = ArrayList<Pair<String, String>>()   // (who, text)
+    private val chat = ArrayList<Pair<String, String>>()     // what Gemini sees: (who, text)
+    private val shownLog = ArrayList<Pair<String, String>>() // what the screen shows: (who, text)
     private var running: Agent? = null
 
-    // Attachments and shared text waiting to be sent with the next message
     private val pending = ArrayList<Attachment>()
     private var sharedText: String? = null
 
-    // Voice
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     @Volatile private var speaking = 0
     private var voiceChat = false
 
+    private val ui = Handler(Looper.getMainLooper())
+    private var typingView: TextView? = null
+    private var typingStep = 0
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dpf(v: Int) = v * resources.displayMetrics.density
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.rgb(25, 60, 120)
+        pal = Palette(Palette.isDark(this))
+        window.statusBarColor = pal.accent
+        window.navigationBarColor = if (Palette.isDark(this)) pal.surface else Color.BLACK
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(242, 244, 248))
+            setBackgroundColor(pal.bg)
         }
+        root.addView(buildHeader())
 
-        // Top bar
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.rgb(25, 60, 120))
-            setPadding(dp(8), dp(6), dp(4), dp(6))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(TextView(this).apply {
-            text = "Pocket Assistant"
-            setTextColor(Color.WHITE)
-            textSize = 17f
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        voiceBtn = smallButton("🗣") { if (voiceChat) stopVoiceChat("Voice chat ended.") else startVoiceChat() }
-        top.addView(voiceBtn)
-        speakBtn = smallButton(if (Store.speak(this)) "🔊" else "🔇") {
-            val on = !Store.speak(this)
-            Store.setSpeak(this, on)
-            speakBtn.text = if (on) "🔊" else "🔇"
-            if (!on && !voiceChat) tts?.stop()
-            addBubble("assistant", if (on) "I'll read my replies aloud." else "Voice replies off.", remember = false)
-        }
-        top.addView(speakBtn)
-        top.addView(smallButton("🧠") { showMemory() })
-        top.addView(smallButton("⚙") { showSettings() })
-        top.addView(smallButton("🗑") { chat.clear(); messages.removeAllViews(); tts?.stop() })
-        root.addView(top)
-
-        // Agents row
+        // Saved agents as chips
         agentRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(10), dp(8), dp(10), dp(6))
         }
         root.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -109,23 +99,22 @@ class MainActivity : Activity() {
         // Messages
         messages = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(12), dp(4), dp(12), dp(12))
         }
-        scroller = ScrollView(this).apply { addView(messages) }
+        scroller = ScrollView(this).apply { addView(messages); isVerticalScrollBarEnabled = false }
         root.addView(scroller, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
-        // Attachments waiting to be sent
+        // Attachments waiting to be sent + one-tap prompts
         attachBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(10), dp(4), dp(10), 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(2))
             visibility = View.GONE
         }
         root.addView(attachBar)
-
-        // One-tap prompts for attachments and shared text
         quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(6), 0, dp(6), 0)
+            setPadding(dp(10), dp(2), dp(10), dp(4))
         }
         quickScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -133,39 +122,14 @@ class MainActivity : Activity() {
             addView(quickRow)
         }
         root.addView(quickScroll)
-        for ((label, instruction) in QUICK) quickRow.addView(smallButton(label) { quick(label, instruction) })
+        for ((label, instruction) in QUICK) quickRow.addView(chip(label) { quick(instruction, label) })
 
-        // Input
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(4), dp(6), dp(4), dp(8))
-            setBackgroundColor(Color.WHITE)
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        bottom.addView(smallButton("📎") { chooseAttachment() })
-        input = EditText(this).apply {
-            hint = "Ask, or attach a photo/PDF…"
-            maxLines = 4
-        }
-        bottom.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        bottom.addView(smallButton("🎤") { listen() })
-        sendBtn = Button(this).apply {
-            text = "Send"
-            isAllCaps = false
-            setOnClickListener { onSend() }
-        }
-        bottom.addView(sendBtn)
-        root.addView(bottom)
-
+        root.addView(buildInputBar())
         setContentView(root)
+
         refreshAgents()
-        addBubble("assistant", remember = false, text = "Hi! I'm your Pocket Assistant.\n\n" +
-            "• 📎 Attach a photo or PDF (bills, notes, homework, menus), or share a screenshot to me from any app.\n" +
-            "• 🌐 Ask about news, weather, scores or facts, and I'll look them up live.\n" +
-            "• 🎤 to speak once, 🗣 for a hands-free voice chat. You can also add the \"Pocket voice\" tile to your quick settings.\n" +
-            "• \"Remind me at 6 pm to pay rent\", \"WhatsApp Mom I'm running late\", \"Wake me at 6:30\".\n" +
-            "• Tell me things to remember (🧠), and say \"Send me a daily briefing at 7:30\".\n\n" +
-            "For messages, calls and events, I fill everything in and you tap the final send, call or save button.")
+        restoreChat()
+        if (shownLog.isEmpty()) showWelcome()
 
         Notify.ensureChannel(this)
         Scheduler.restoreAll(this)
@@ -183,32 +147,221 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         tts?.shutdown()
+        ui.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
-    private fun smallButton(label: String, onClick: () -> Unit) = Button(this).apply {
+    // ---------- Building the screen ----------
+
+    private fun buildHeader(): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pal.gradient()
+            setPadding(dp(14), dp(10), dp(6), dp(12))
+            elevation = dpf(4)
+        }
+        val avatar = TextView(this).apply {
+            text = "✦"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = pal.rounded(Color.argb(55, 255, 255, 255), dpf(20))
+        }
+        header.addView(avatar, LinearLayout.LayoutParams(dp(40), dp(40)))
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        titles.addView(TextView(this).apply {
+            text = "Pocket Assistant"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        })
+        statusText = TextView(this).apply {
+            text = "Ready"
+            textSize = 12f
+            setTextColor(Color.argb(210, 255, 255, 255))
+        }
+        titles.addView(statusText)
+        header.addView(titles, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+
+        voiceBtn = headerIcon("🗣") { if (voiceChat) stopVoiceChat("Voice chat ended.") else startVoiceChat() }
+        speakBtn = headerIcon(if (Store.speak(this)) "🔊" else "🔇") {
+            val on = !Store.speak(this)
+            Store.setSpeak(this, on)
+            speakBtn.text = if (on) "🔊" else "🔇"
+            if (!on && !voiceChat) tts?.stop()
+            note(if (on) "I'll read my replies aloud." else "Voice replies off.")
+        }
+        header.addView(voiceBtn)
+        header.addView(speakBtn)
+        header.addView(headerIcon("🧠") { showMemory() })
+        header.addView(headerIcon("⋮") { showMenu() })
+        return header
+    }
+
+    private fun buildInputBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(10))
+            setBackgroundColor(pal.surface)
+            elevation = dpf(8)
+        }
+        bar.addView(roundIcon("📎", pal.surface2) { chooseAttachment() })
+        input = EditText(this).apply {
+            hint = "Message Pocket Assistant…"
+            setHintTextColor(pal.subtext)
+            setTextColor(pal.text)
+            textSize = 15f
+            maxLines = 5
+            background = pal.rounded(pal.surface2, dpf(22))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        bar.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6); marginEnd = dp(6) })
+        bar.addView(roundIcon("🎤", pal.surface2) { listen() })
+        sendBtn = roundIcon("➤", 0) { onSend() }.apply {
+            background = pal.gradient(dpf(22))
+            setTextColor(Color.WHITE)
+        }
+        bar.addView(sendBtn, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(6) })
+        return bar
+    }
+
+    private fun ripple(): android.graphics.drawable.Drawable? {
+        val tv = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true)
+        return if (tv.resourceId != 0) getDrawable(tv.resourceId) else null
+    }
+
+    private fun headerIcon(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 12f
-        isAllCaps = false
-        minWidth = 0
-        minimumWidth = 0
-        setPadding(dp(9), 0, dp(9), 0)
+        textSize = 18f
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        background = ripple()
+        layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
         setOnClickListener { onClick() }
     }
 
-    // ---------- Things shared from other apps, and the voice tile ----------
+    private fun roundIcon(label: String, color: Int, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 17f
+        gravity = Gravity.CENTER
+        setTextColor(pal.text)
+        if (color != 0) background = pal.rounded(color, dpf(22))
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        foreground = ripple()
+        setOnClickListener { onClick() }
+    }
+
+    private fun chip(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 13f
+        setTextColor(pal.chipText)
+        setTypeface(typeface, Typeface.BOLD)
+        background = pal.rounded(pal.chip, dpf(18))
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        foreground = ripple()
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun dialog() = AlertDialog.Builder(this,
+        if (Palette.isDark(this)) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
+
+    private fun setStatus(s: String) { statusText.text = s }
+
+    // ---------- Welcome ----------
+
+    private fun showWelcome() {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pal.rounded(pal.surface, dpf(22))
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+            elevation = dpf(2)
+            tag = "welcome"
+        }
+        card.addView(TextView(this).apply {
+            text = "✦  Hi! How can I help today?"
+            textSize = 19f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(pal.text)
+        })
+        card.addView(TextView(this).apply {
+            text = "Chat, photos & PDFs, live news and weather, reminders, voice, and messages ready to send. Tap an idea to try it:"
+            textSize = 14f
+            setTextColor(pal.subtext)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        for (idea in IDEAS) {
+            card.addView(TextView(this).apply {
+                text = idea
+                textSize = 14f
+                setTextColor(pal.text)
+                background = pal.rounded(pal.surface2, dpf(14))
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                foreground = ripple()
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) }
+                setOnClickListener { val q = idea.substringAfter("  "); startTask(q, q) }
+            })
+        }
+        card.addView(TextView(this).apply {
+            text = "Tip: Share → Ask Pocket Assistant works from any app. Add the widget to your home screen, or the \"Pocket voice\" tile to quick settings."
+            textSize = 12f
+            setTextColor(pal.subtext)
+            setPadding(0, dp(12), 0, 0)
+        })
+        messages.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        animateIn(card)
+    }
+
+    private fun removeWelcome() {
+        for (i in messages.childCount - 1 downTo 0) if (messages.getChildAt(i).tag == "welcome") messages.removeViewAt(i)
+    }
+
+    // ---------- Menu ----------
+
+    private fun showMenu() {
+        val items = arrayOf("⚙  Settings", "🔔  Allow permissions", "🗑  Clear chat", "ℹ  What can you do?")
+        dialog().setItems(items) { _, which ->
+            when (which) {
+                0 -> showSettings()
+                1 -> askPermissions()
+                2 -> clearChat()
+                3 -> startTask("What can you do?", "Briefly list everything you can do for me in this app, grouped with emojis.")
+            }
+        }.show()
+    }
+
+    private fun clearChat() {
+        chat.clear(); shownLog.clear(); saveChat()
+        messages.removeAllViews(); tts?.stop()
+        showWelcome()
+    }
+
+    // ---------- Shared from other apps, widget and tile ----------
 
     private fun handleIntent(i: Intent?) {
         if (i == null) return
         when (i.action) {
             ACTION_VOICE -> { i.action = null; startVoiceChat() }
+            ACTION_ASK -> {
+                i.action = null
+                input.requestFocus()
+                input.postDelayed({
+                    (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                }, 250)
+            }
             Intent.ACTION_SEND -> {
                 i.getStringExtra(Intent.EXTRA_TEXT)?.let { setShared(it) }
                 @Suppress("DEPRECATION")
                 val uri = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 if (uri != null) loadFiles(listOf(uri))
                 i.action = null
-                addBubble("assistant", "Got it 👍 Pick an option below, or type what you want me to do with it.", remember = false)
+                note("Got it 👍 Tap an option below, or type what you'd like me to do with it.")
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 @Suppress("DEPRECATION")
@@ -216,7 +369,7 @@ class MainActivity : Activity() {
                 if (!uris.isNullOrEmpty()) loadFiles(uris.take(5))
                 i.getStringExtra(Intent.EXTRA_TEXT)?.let { setShared(it) }
                 i.action = null
-                addBubble("assistant", "Got it 👍 Pick an option below, or type what you want me to do with it.", remember = false)
+                note("Got it 👍 Tap an option below, or type what you'd like me to do with it.")
             }
         }
     }
@@ -229,9 +382,8 @@ class MainActivity : Activity() {
     // ---------- Attachments ----------
 
     private fun chooseAttachment() {
-        AlertDialog.Builder(this)
-            .setTitle("Attach")
-            .setItems(arrayOf("📷 Take a photo", "🖼 Choose photos or a PDF")) { _, which ->
+        dialog().setTitle("Attach")
+            .setItems(arrayOf("📷  Take a photo", "🖼  Choose photos or a PDF")) { _, which ->
                 if (which == 0) takePhoto() else pickFiles()
             }
             .show()
@@ -246,7 +398,7 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(i, REQ_CAMERA)
         } catch (e: ActivityNotFoundException) {
-            addBubble("assistant", "⚠ No camera app found. Choose a photo instead.", remember = false)
+            note("⚠ No camera app found. Choose a photo instead.")
         }
     }
 
@@ -260,7 +412,7 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             startActivityForResult(i, REQ_PICK)
         } catch (e: ActivityNotFoundException) {
-            addBubble("assistant", "⚠ No file picker found on this phone.", remember = false)
+            note("⚠ No file picker found on this phone.")
         }
     }
 
@@ -271,7 +423,7 @@ class MainActivity : Activity() {
                     val a = Files.load(applicationContext, u)
                     runOnUiThread { if (pending.size < 5) pending.add(a); refreshAttachBar() }
                 } catch (e: Exception) {
-                    runOnUiThread { addBubble("assistant", "⚠ ${e.message ?: "Couldn't open that file."}", remember = false) }
+                    runOnUiThread { note("⚠ ${e.message ?: "Couldn't open that file."}") }
                 }
             }
         }
@@ -279,25 +431,31 @@ class MainActivity : Activity() {
 
     private fun refreshAttachBar() {
         attachBar.removeAllViews()
-        val labels = pending.map { it.label } + listOfNotNull(sharedText?.let { "📝 \"" + it.take(30).replace('\n', ' ') + "…\"" })
-        for (l in labels) attachBar.addView(TextView(this).apply {
+        val labels = pending.map { it.label } + listOfNotNull(sharedText?.let { "📝 \"" + it.take(28).replace('\n', ' ') + "…\"" })
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (l in labels) inner.addView(TextView(this).apply {
             text = l
             textSize = 12f
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(Color.rgb(220, 228, 245)) }
-        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(6) })
-        if (labels.isNotEmpty()) attachBar.addView(smallButton("✕") { pending.clear(); sharedText = null; refreshAttachBar() })
+            setTextColor(pal.text)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = pal.rounded(pal.surface, dpf(12), dp(1), pal.chip)
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
+        attachBar.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(inner) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        if (labels.isNotEmpty()) {
+            val x = roundIcon("✕", pal.surface2) { pending.clear(); sharedText = null; refreshAttachBar() }
+            attachBar.addView(x, LinearLayout.LayoutParams(dp(34), dp(34)))
+        }
         val show = labels.isNotEmpty()
         attachBar.visibility = if (show) View.VISIBLE else View.GONE
         quickScroll.visibility = if (show) View.VISIBLE else View.GONE
     }
 
-    private fun quick(label: String, instruction: String) {
+    private fun quick(instruction: String, label: String) {
         if (pending.isEmpty() && sharedText == null) return
         sendWithAttachments(label, instruction)
     }
 
-    /** Sends a message together with any waiting attachments / shared text. */
     private fun sendWithAttachments(shown: String, instruction: String) {
         val files = ArrayList(pending)
         val shared = sharedText
@@ -314,7 +472,7 @@ class MainActivity : Activity() {
     // ---------- Chat ----------
 
     private fun onSend() {
-        running?.let { it.stopped = true; addBubble("assistant", "Stopping…", remember = false); return }
+        running?.let { it.stopped = true; note("Stopping…"); return }
         val text = input.text.toString().trim()
         if (pending.isNotEmpty() || sharedText != null) {
             input.setText("")
@@ -328,49 +486,141 @@ class MainActivity : Activity() {
 
     private fun startTask(shown: String, task: String, files: List<Attachment> = emptyList()) {
         if (running != null) return
+        removeWelcome()
         val history = chat.toList()
-        addBubble("user", shown, remember = false)
+        bubble("user", shown)
         chat.add("user" to (task.take(3000) + if (files.isEmpty()) "" else "\n[attached: " + files.joinToString { it.label } + "]"))
+        saveChat()
         val agent = Agent(
             applicationContext,
-            say = { msg -> runOnUiThread { addBubble("assistant", msg) } },
-            onFinish = { runOnUiThread { running = null; sendBtn.text = "Send"; afterReply() } }
+            say = { msg -> runOnUiThread { assistantSays(msg) } },
+            onFinish = { runOnUiThread { running = null; sendBtn.text = "➤"; hideTyping(); setStatus(if (voiceChat) "Voice chat on" else "Ready"); afterReply() } }
         )
         running = agent
-        sendBtn.text = "Stop"
-        addBubble("assistant", "…thinking")
+        sendBtn.text = "■"
+        setStatus(if (files.isEmpty()) "Thinking…" else "Reading your file…")
+        showTyping()
         agent.run(task, history, files)
     }
 
-    private fun addBubble(who: String, text: String, remember: Boolean = true) {
-        // Replace the "…thinking" placeholder with the first real reply
-        if (messages.childCount > 0) {
-            val last = messages.getChildAt(messages.childCount - 1)
-            if (last.tag == "thinking") messages.removeView(last)
-        }
-        if (remember && text != "…thinking") chat.add(who to text)
+    private fun assistantSays(msg: String) {
+        hideTyping()
+        if (msg.startsWith("🌐")) { setStatus("Looking it up live…"); showTyping(); return }
+        chat.add("assistant" to msg)
+        bubble("assistant", msg)
+        saveChat()
+        speakOut(msg)
+    }
 
+    /** A short note from the assistant that isn't part of the conversation. */
+    private fun note(msg: String) {
+        removeWelcome()
+        bubble("assistant", msg, save = false)
+    }
+
+    private fun bubble(who: String, text: String, save: Boolean = true, animate: Boolean = true) {
+        if (save) shownLog.add(who to text)
         val isUser = who == "user"
+        val r = dpf(20); val small = dpf(6)
         val tv = TextView(this).apply {
-            this.text = text
             textSize = 15f
-            setTextIsSelectable(true)
-            setTextColor(if (isUser) Color.WHITE else Color.rgb(30, 30, 30))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(if (isUser) Color.rgb(40, 90, 170) else Color.WHITE)
+            setLineSpacing(0f, 1.15f)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            if (isUser) {
+                this.text = text
+                setTextColor(Color.WHITE)
+                background = pal.gradient().apply { cornerRadii = floatArrayOf(r, r, small, small, r, r, r, r) }
+            } else {
+                this.text = Markdown.render(text, pal.codeBg)
+                setTextColor(pal.text)
+                setLinkTextColor(pal.chipText)
+                background = pal.rounded(pal.surface, 0f).apply { cornerRadii = floatArrayOf(small, small, r, r, r, r, r, r) }
+                elevation = dpf(1)
+                Linkify.addLinks(this, Linkify.WEB_URLS or Linkify.PHONE_NUMBERS or Linkify.EMAIL_ADDRESSES)
+                movementMethod = LinkMovementMethod.getInstance()
             }
-            if (text == "…thinking") tag = "thinking"
+            maxWidth = (resources.displayMetrics.widthPixels * 0.84).toInt()
+            setOnLongClickListener { bubbleMenu(text); true }
         }
         val lp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = if (isUser) Gravity.END else Gravity.START
-            topMargin = dp(6)
+            topMargin = dp(8)
         }
-        tv.maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
-        if (!isUser && remember && text != "…thinking" && !text.startsWith("🌐")) speakOut(text)
         messages.addView(tv, lp)
+        if (animate) animateIn(tv)
         scroller.post { scroller.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun animateIn(v: View) {
+        v.alpha = 0f; v.translationY = dpf(10)
+        v.animate().alpha(1f).translationY(0f).setDuration(220).start()
+    }
+
+    private fun bubbleMenu(text: String) {
+        dialog().setItems(arrayOf("📋  Copy", "📤  Share", "🔊  Read aloud")) { _, which ->
+            when (which) {
+                0 -> {
+                    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Pocket Assistant", text))
+                    if (Build.VERSION.SDK_INT < 33) note("Copied ✅")
+                }
+                1 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share"))
+                2 -> if (ttsReady) { speaking++; tts?.speak(cleanForSpeech(text), TextToSpeech.QUEUE_FLUSH, null, "one" + System.nanoTime()) }
+            }
+        }.show()
+    }
+
+    // Animated "typing" dots while waiting
+    private val typingTick = object : Runnable {
+        override fun run() {
+            val tv = typingView ?: return
+            typingStep = (typingStep + 1) % 3
+            tv.text = listOf("●  ○  ○", "○  ●  ○", "○  ○  ●")[typingStep]
+            ui.postDelayed(this, 350)
+        }
+    }
+
+    private fun showTyping() {
+        if (typingView != null) return
+        val tv = TextView(this).apply {
+            text = "●  ○  ○"
+            textSize = 13f
+            setTextColor(pal.accent2)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = pal.rounded(pal.surface, dpf(18))
+        }
+        messages.addView(tv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        typingView = tv
+        ui.postDelayed(typingTick, 350)
+        scroller.post { scroller.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun hideTyping() {
+        typingView?.let { messages.removeView(it) }
+        typingView = null
+        ui.removeCallbacks(typingTick)
+    }
+
+    // ---------- Saving the chat ----------
+
+    private fun saveChat() {
+        val prefs = getSharedPreferences("pocket", MODE_PRIVATE)
+        fun enc(list: List<Pair<String, String>>) = JSONArray().also { a ->
+            for ((w, t) in list.takeLast(80)) a.put(JSONObject().put("w", w).put("t", t.take(4000)))
+        }.toString()
+        prefs.edit().putString("chat_hist", enc(chat)).putString("chat_view", enc(shownLog)).apply()
+    }
+
+    private fun restoreChat() {
+        val prefs = getSharedPreferences("pocket", MODE_PRIVATE)
+        fun dec(s: String?): List<Pair<String, String>> = try {
+            val a = JSONArray(s ?: "[]")
+            (0 until a.length()).map { k -> a.getJSONObject(k).let { o -> o.optString("w") to o.optString("t") } }
+        } catch (e: Exception) { emptyList() }
+        chat.addAll(dec(prefs.getString("chat_hist", null)))
+        for ((w, t) in dec(prefs.getString("chat_view", null))) {
+            shownLog.add(w to t)
+            bubble(w, t, save = false, animate = false)
+        }
     }
 
     // ---------- Voice ----------
@@ -392,37 +642,41 @@ class MainActivity : Activity() {
 
     private fun finishedSpeaking() {
         speaking = maxOf(0, speaking - 1)
-        if (speaking == 0) runOnUiThread { if (voiceChat && running == null) scroller.postDelayed({ if (voiceChat && running == null) listen() }, 400) }
+        if (speaking == 0) ui.postDelayed({ if (voiceChat && running == null && speaking == 0) listen() }, 400)
     }
+
+    private fun cleanForSpeech(text: String) = text.replace(Regex("https?://\\S+"), "link")
+        .replace(Regex("[*_`#]"), "")
+        .replace(Regex("[^\\p{L}\\p{N}\\p{P}\\s]"), "").trim()
 
     private fun speakOut(text: String) {
         if (!(Store.speak(this) || voiceChat) || !ttsReady) return
-        val clean = text.replace(Regex("https?://\\S+"), "link")
-            .replace(Regex("[^\\p{L}\\p{N}\\p{P}\\s]"), "").trim()
+        val clean = cleanForSpeech(text)
         if (clean.isEmpty()) return
         speaking++
         tts?.speak(clean, TextToSpeech.QUEUE_ADD, null, "msg" + System.nanoTime())
     }
 
-    /** In voice chat, listen again once the reply has finished being spoken. */
     private fun afterReply() {
-        if (voiceChat && speaking == 0) scroller.postDelayed({ if (voiceChat && running == null && speaking == 0) listen() }, 600)
+        if (voiceChat && speaking == 0) ui.postDelayed({ if (voiceChat && running == null && speaking == 0) listen() }, 600)
     }
 
     private fun startVoiceChat() {
         if (voiceChat) return
         voiceChat = true
         voiceBtn.text = "⏹"
-        addBubble("assistant", "🗣 Voice chat on. Talk to me, and say \"stop\" or tap ⏹ to end.", remember = false)
+        setStatus("Voice chat on")
+        note("🗣 Voice chat on. Talk to me, and say \"stop\" or tap ⏹ to end.")
         listen()
     }
 
-    private fun stopVoiceChat(note: String) {
+    private fun stopVoiceChat(msg: String) {
         if (!voiceChat) return
         voiceChat = false
         voiceBtn.text = "🗣"
         tts?.stop(); speaking = 0
-        addBubble("assistant", note, remember = false)
+        setStatus("Ready")
+        note(msg)
     }
 
     private fun listen() {
@@ -435,7 +689,7 @@ class MainActivity : Activity() {
             startActivityForResult(i, REQ_VOICE)
         } catch (e: ActivityNotFoundException) {
             voiceChat = false; voiceBtn.text = "🗣"
-            addBubble("assistant", "⚠ Voice typing isn't available on this phone. Install or update the Google app to use 🎤.", remember = false)
+            note("⚠ Voice typing isn't available on this phone. Install or update the Google app to use 🎤.")
         }
     }
 
@@ -475,10 +729,7 @@ class MainActivity : Activity() {
         val wanted = mutableListOf(Manifest.permission.READ_CONTACTS)
         if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) {
-            addBubble("assistant", "✅ Contacts and notifications are already allowed.", remember = false)
-            return
-        }
+        if (missing.isEmpty()) { note("✅ Contacts and notifications are already allowed."); return }
         if (wantsSettingsFallback && missing.any { !shouldShowRequestPermissionRationale(it) }) {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             return
@@ -491,9 +742,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_PERMS) return
         val denied = permissions.filterIndexed { i, _ -> grantResults.getOrNull(i) != PackageManager.PERMISSION_GRANTED }
-        if (denied.isNotEmpty()) addBubble("assistant",
-            "Some permissions weren't allowed. Without contacts I need phone numbers; without notifications, reminders and briefings can't show. You can allow them any time in ⚙ Settings.",
-            remember = false)
+        if (denied.isNotEmpty()) note("Some permissions weren't allowed. Without contacts I need phone numbers; without notifications, reminders and briefings can't show. You can allow them any time from ⋮ → Allow permissions.")
     }
 
     // ---------- Memory ----------
@@ -502,11 +751,11 @@ class MainActivity : Activity() {
         val mem = Store.memory(this)
         val text = if (mem.length() == 0) "Nothing saved yet.\n\nTell me things like \"Remember my sister's name is Priya\" or \"Remember I live in Pune\"."
         else (0 until mem.length()).joinToString("\n") { "• " + mem.optString(it) }
-        AlertDialog.Builder(this)
-            .setTitle("What I remember")
+        dialog()
+            .setTitle("🧠  What I remember")
             .setMessage(text + "\n\nThis stays on your phone and is sent to Gemini with each message so I can use it.")
             .setPositiveButton("Close", null)
-            .setNegativeButton("Forget all") { _, _ -> Store.clearMemory(this); addBubble("assistant", "🧹 I've forgotten everything you told me.", remember = false) }
+            .setNegativeButton("Forget all") { _, _ -> Store.clearMemory(this); note("🧹 I've forgotten everything you told me.") }
             .show()
     }
 
@@ -517,13 +766,11 @@ class MainActivity : Activity() {
         val list = Prefs.agents(this)
         for (i in 0 until list.length()) {
             val a = list.getJSONObject(i)
-            val b = smallButton("▶ " + a.optString("name")) {
-                startTask("Run agent: ${a.optString("name")}", a.optString("task"))
-            }
-            b.setOnLongClickListener { editAgent(i); true }
-            agentRow.addView(b)
+            val c = chip("▶  " + a.optString("name")) { startTask("Run agent: ${a.optString("name")}", a.optString("task")) }
+            c.setOnLongClickListener { editAgent(i); true }
+            agentRow.addView(c)
         }
-        agentRow.addView(smallButton("+ Agent") { editAgent(-1) })
+        agentRow.addView(chip("＋  Agent") { editAgent(-1) })
     }
 
     private fun editAgent(index: Int) {
@@ -537,7 +784,7 @@ class MainActivity : Activity() {
             setText(existing?.optString("task") ?: "")
         }
         box.addView(name); box.addView(task)
-        val d = AlertDialog.Builder(this)
+        val d = dialog()
             .setTitle(if (existing == null) "New agent" else "Edit agent")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
@@ -574,22 +821,19 @@ class MainActivity : Activity() {
         }
         box.addView(key)
         box.addView(TextView(this).apply {
-            text = "Model (\"gemini-flash-latest\" always follows Google's newest Flash; if a model is out of free requests I switch to another automatically):"
+            text = "Model (\"gemini-flash-latest\" always follows Google's newest Flash; if a model is out of free requests I switch automatically):"
             setPadding(0, dp(10), 0, 0)
         })
         box.addView(model)
-        box.addView(Button(this).apply {
-            text = "Find newest free models"
-            isAllCaps = false
+        box.addView(TextView(this).apply {
+            text = "🔎  Find newest free models"
+            setTextColor(pal.accent)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(12), 0, dp(4))
             setOnClickListener { findModels(key.text.toString().trim(), model) }
         })
-        box.addView(Button(this).apply {
-            text = "Allow permissions (contacts, notifications)"
-            isAllCaps = false
-            setOnClickListener { askPermissions() }
-        })
-        AlertDialog.Builder(this)
-            .setTitle("Settings")
+        dialog()
+            .setTitle("⚙  Settings")
             .setView(box)
             .setPositiveButton("Save") { _, _ -> Prefs.save(this, key.text.toString(), model.text.toString()) }
             .setNeutralButton("Get free key") { _, _ ->
@@ -607,8 +851,7 @@ class MainActivity : Activity() {
                 if (result.isEmpty()) { field.error = "Couldn't get the list. Check the key and internet."; return@runOnUiThread }
                 Prefs.setModelCache(this, result)
                 val options = (listOf(Prefs.DEFAULT_MODEL) + result).toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle("Pick a model (newest first)")
+                dialog().setTitle("Pick a model (newest first)")
                     .setItems(options) { _, which -> field.setText(options[which]) }
                     .show()
             }
@@ -621,8 +864,16 @@ class MainActivity : Activity() {
         const val REQ_PICK = 3
         const val REQ_CAMERA = 4
         const val ACTION_VOICE = "com.pocket.assistant.VOICE"
+        const val ACTION_ASK = "com.pocket.assistant.ASK"
 
         val STOP_WORDS = listOf("stop", "bye", "goodbye", "exit", "end", "quit", "band karo", "bas")
+
+        val IDEAS = listOf(
+            "🌦  What's the weather in Mumbai today?",
+            "📰  Give me today's top 5 news headlines",
+            "🔔  Remind me at 6 pm to call Mom",
+            "🗓  Help me plan my day"
+        )
 
         val QUICK = listOf(
             "Summarise" to "Summarise this in a few short bullet points.",
@@ -630,7 +881,7 @@ class MainActivity : Activity() {
             "Draft a reply" to "Draft a short, polite reply I can send to this. Give just the reply text.",
             "Translate to Hindi" to "Translate this into simple Hindi.",
             "Key details" to "Pull out the key details: names, amounts, dates, deadlines and anything I must do.",
-            "What should I do?" to "What should I do about this? Give clear next steps. If it looks like a scam or fraud, warn me."
+            "Is this a scam?" to "Is this a scam, fraud or phishing attempt? Explain the warning signs and what I should do."
         )
     }
 }

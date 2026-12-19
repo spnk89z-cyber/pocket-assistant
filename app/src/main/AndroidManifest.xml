@@ -67,7 +67,8 @@
 
     <application
         android:allowBackup="false"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="Pocket Assistant"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -120,6 +121,12 @@
             </intent-filter>
         </service>
 
+        <receiver android:name=".PocketWidget" android:exported="true" android:label="Pocket Assistant">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info" />
+        </receiver>
         <receiver android:name=".ReminderReceiver" android:exported="false" />
         <receiver android:name=".BriefingReceiver" android:exported="false" />
         <receiver android:name=".BootReceiver" android:exported="true">

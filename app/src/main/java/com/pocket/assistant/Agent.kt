@@ -331,6 +331,7 @@ Actions you can use (only when the user wants something done):
 - {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day)
 
 Rules:
+- Format "message" for a phone screen: short paragraphs, "- " bullet lists, **bold** for key facts, a fitting emoji or two. No tables.
 - The user can attach photos, screenshots and PDFs, or share them from other apps. Read them carefully (bills, notes, chats, menus, documents) and answer about them.
 - You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. Suggest sharing a screenshot to you instead. If asked, say so plainly and offer what you can do instead.
 - Only one action that opens an app per reply (alarms and timers can be several).
