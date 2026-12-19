@@ -166,6 +166,7 @@ object Alerts {
             }
             sp.edit().putString("alerted", done.takeLast(120).joinToString(",")).apply()
         }
+        moneyAlerts(ctx)
         if (Smart.on(ctx, Smart.BIRTHDAYS)) {
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -183,6 +184,29 @@ object Alerts {
                     Notify.show(ctx, 6000 + i, title, "Tap “Write a wish” and I'll draft a message for you.", listOf(action))
                 }
             }
+        }
+    }
+
+    /** Once a day after 9 am: bills coming due and medicines running low. */
+    private fun moneyAlerts(ctx: Context) {
+        val sp = Smart.prefs(ctx)
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (sp.getString("money_day", "") == today || Calendar.getInstance().get(Calendar.HOUR_OF_DAY) < 9) return
+        sp.edit().putString("money_day", today).apply()
+        val dayFmt = SimpleDateFormat("EEE d MMM", Locale.ENGLISH)
+        Money.bills(ctx).forEachIndexed { i, b ->
+            val daysAway = ((b.optLong("next") - System.currentTimeMillis()) / 86_400_000L).toInt()
+            if (daysAway <= b.optInt("remind", 2)) {
+                val whenText = when { daysAway < 0 -> "overdue"; daysAway == 0 -> "due today"; daysAway == 1 -> "due tomorrow"; else -> "due ${dayFmt.format(Date(b.optLong("next")))}" }
+                val paid = PendingIntent.getBroadcast(ctx, 7000 + i, Intent(ctx, MoneyActionReceiver::class.java).setAction("paid").putExtra("id", b.optLong("id")).putExtra("n", 7000 + i),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                Notify.show(ctx, 7000 + i, "💳 ${b.optString("name")} ${Data.money(b.optDouble("amount"))} is $whenText", "Tap “Mark paid” once it's done and I'll log it.",
+                    listOf(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(ctx, android.R.drawable.checkbox_on_background), "Mark paid", paid).build()))
+            }
+        }
+        Money.medicines(ctx).forEachIndexed { i, m ->
+            val left = Money.daysLeft(m)
+            if (left <= m.optInt("refillDays", 5)) Notify.show(ctx, 7500 + i, "💊 ${m.optString("name")}: about $left day(s) left", "Time to reorder or refill. Tell me when you've refilled.")
         }
     }
 
@@ -247,5 +271,15 @@ object Updates {
         val sp = Smart.prefs(ctx)
         val n = sp.getInt("upd_build", 0)
         return if (n > BuildConfig.VERSION_CODE) Info(n, sp.getString("upd_url", "") ?: "", sp.getString("upd_page", "") ?: "") else null
+    }
+}
+
+/** "Mark paid" on a bill notification. */
+class MoneyActionReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        if (intent.action == "paid") {
+            Money.payBill(ctx, intent.getLongExtra("id", 0L).toString())
+            ctx.getSystemService(android.app.NotificationManager::class.java).cancel(intent.getIntExtra("n", 0))
+        }
     }
 }

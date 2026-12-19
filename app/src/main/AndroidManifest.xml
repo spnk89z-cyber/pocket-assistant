@@ -148,6 +148,8 @@
         <receiver android:name=".ReminderReceiver" android:exported="false" />
         <receiver android:name=".ReminderActionReceiver" android:exported="false" />
         <receiver android:name=".EventAlertReceiver" android:exported="false" />
+        <receiver android:name=".HabitReceiver" android:exported="false" />
+        <receiver android:name=".MoneyActionReceiver" android:exported="false" />
         <service
             android:name=".AlertJob"
             android:exported="false"

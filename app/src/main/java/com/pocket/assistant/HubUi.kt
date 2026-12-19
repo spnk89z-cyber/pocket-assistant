@@ -82,11 +82,18 @@ fun HubSheet(vm: MainActivity) {
         Triple("📅", "Calendar") { vm.showHub = false; vm.showToday = true },
         Triple("🌐", "Translator") { vm.showHub = false; vm.translatorOpen = true },
         Triple("📚", "Study") { vm.studyFromPhoto() },
+        Triple("💪", "Habits") { vm.showHub = false; vm.showHabits = true },
+        Triple("💳", "Bills") { vm.showHub = false; vm.showBills = true },
+        Triple("🤝", "Lent & splits") { vm.showHub = false; vm.showPeople = true },
+        Triple("🎯", "Goals") { vm.showHub = false; vm.showGoals = true },
+        Triple("💊", "Medicines") { vm.showHub = false; vm.showMeds = true },
+        Triple("🧮", "Calculators") { vm.showHub = false; vm.showCalc = true },
         Triple("🕘", "Chats") { vm.showHub = false; vm.showChats = true },
+        Triple("💾", "Backup") { vm.showHub = false; vm.showBackup = true },
         Triple("🧠", "Memory") { vm.showHub = false; vm.loadMemory(); vm.showMemory = true },
         Triple("⚙", "Settings") { vm.showHub = false; vm.showSettings = true }
     )
-    Column(Modifier.padding(horizontal = 20.dp)) {
+    Column(Modifier.padding(horizontal = 20.dp).verticalScroll(rememberScrollState())) {
         Text("Hub", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text("Everything ${vm.assistantName} can manage for you", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
         Spacer(Modifier.height(16.dp))
@@ -109,7 +116,7 @@ fun HubSheet(vm: MainActivity) {
 }
 
 @Composable
-private fun SheetTitle(title: String, subtitle: String) {
+fun SheetTitle(title: String, subtitle: String) {
     Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
     Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(12.dp))
@@ -213,6 +220,33 @@ fun ExpensesSheet(vm: MainActivity) {
                     )
                 }
             }
+        }
+        val inc = remember(tick, year, month) { Money.monthIncome(vm, year, month) }
+        var addingIncome by remember { mutableStateOf(false) }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("💰 Income ${Data.money(inc)}", style = MaterialTheme.typography.bodyLarge)
+                if (inc > 0) Text((if (inc >= total) "Saved " else "Overspent ") + Data.money(kotlin.math.abs(inc - total)) + " this month",
+                    style = MaterialTheme.typography.labelMedium, color = if (inc >= total) cs.primary else cs.error)
+            }
+            TextButton(onClick = { addingIncome = true }) { Text("＋ Income") }
+        }
+        if (addingIncome) {
+            var amt by remember { mutableStateOf("") }
+            var src by remember { mutableStateOf("Salary") }
+            AlertDialog(
+                onDismissRequest = { addingIncome = false },
+                title = { Text("Add income") },
+                text = {
+                    Column {
+                        OutlinedTextField(value = amt, onValueChange = { amt = it.filter { ch -> ch.isDigit() || ch == '.' } }, label = { Text("Amount (₹)") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                        OutlinedTextField(value = src, onValueChange = { src = it }, label = { Text("Source") }, singleLine = true)
+                    }
+                },
+                confirmButton = { TextButton(onClick = { amt.toDoubleOrNull()?.let { Money.addIncome(vm, it, src, System.currentTimeMillis()); vm.dataTick++ }; addingIncome = false }) { Text("Save") } },
+                dismissButton = { TextButton(onClick = { addingIncome = false }) { Text("Cancel") } }
+            )
         }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

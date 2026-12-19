@@ -333,7 +333,7 @@ private val SUGGESTIONS = listOf(
     "🗓" to "What's on my calendar today?",
     "🌦" to "What's the weather here today?",
     "🛒" to "Add milk, eggs and bread to my shopping list",
-    "💸" to "How much have I spent this month?",
+    "💪" to "Help me build a habit of drinking 8 glasses of water",
     "🔁" to "Remind me every day at 9 pm to take my medicine",
     "📰" to "Top 5 news headlines today"
 )
@@ -812,6 +812,13 @@ private fun Sheets(vm: MainActivity) {
     FullSheet(vm.showNotes, { vm.showNotes = false }) { NotesSheet(vm) }
     FullSheet(vm.showToday, { vm.showToday = false }) { TodaySheet(vm) }
     FullSheet(vm.showChats, { vm.showChats = false }) { ChatsSheet(vm) }
+    FullSheet(vm.showBills, { vm.showBills = false }) { BillsSheet(vm) }
+    FullSheet(vm.showPeople, { vm.showPeople = false }) { PeopleSheet(vm) }
+    FullSheet(vm.showGoals, { vm.showGoals = false }) { GoalsSheet(vm) }
+    FullSheet(vm.showHabits, { vm.showHabits = false }) { HabitsSheet(vm) }
+    FullSheet(vm.showMeds, { vm.showMeds = false }) { MedicinesSheet(vm) }
+    FullSheet(vm.showCalc, { vm.showCalc = false }) { CalcSheet(vm) }
+    FullSheet(vm.showBackup, { vm.showBackup = false }) { BackupSheet(vm) }
 }
 
 @Composable

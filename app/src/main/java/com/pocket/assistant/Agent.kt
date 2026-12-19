@@ -57,6 +57,8 @@ class Agent(
                     "\nCalendar access: " + (if (Cal.canRead(ctx)) "granted" else "not granted (ask the user to allow it in Settings if needed)") +
                     "\n" + languageRule() +
                     (if (Smart.on(ctx, Smart.AUTO_MEMORY)) "\nAUTO-MEMORY: when the user mentions a lasting personal fact or preference (family names, diet, city, job, routine, likes and dislikes), quietly add a remember action for it, unless it is already remembered. Never remember passwords, OTPs, card or bank numbers, or health details unless asked." else "") +
+                    Money.context(ctx).takeIf { it.isNotBlank() }?.let { "\n" + it }.orEmpty() +
+                    Habits.context(ctx).takeIf { it.isNotBlank() }?.let { "\n" + it }.orEmpty() +
                     (Birthdays.upcoming(ctx, 7).takeIf { it.isNotEmpty() }?.let { "\nUpcoming birthdays/anniversaries from contacts:\n" + Birthdays.describe(it) } ?: "") +
                     "\n\n" + Store.context(ctx) +
                     "\n\n" + Data.context(ctx) +
@@ -128,6 +130,12 @@ class Agent(
                 }
             }
             "read_url" -> Web.page(a.optString("url"))
+            "calc" -> Money.calc(a)
+            "money_query" -> Money.details(ctx)
+            "habits_query" -> Habits.all(ctx).joinToString("\n") { h ->
+                "- ${h.optString("name")} (${h.optString("kind")}, target ${h.optInt("target", 1)}/day): streak ${Habits.streak(ctx, h)}, best ${Habits.longest(ctx, h)}, last 14 days " +
+                    Habits.history(ctx, h, 14).joinToString("") { when (it) { true -> "✓"; false -> "✗"; null -> "·" } }
+            }.ifBlank { "No habits yet." }
             "expenses_query" -> {
                 val m = Regex("(\\d{4})-(\\d{1,2})").find(a.optString("month"))
                 val now = java.util.Calendar.getInstance()
@@ -337,6 +345,56 @@ class Agent(
             }
             "note_delete" -> if (Data.deleteNoteMatching(ctx, a.optString("text"))) "🗑 Note deleted." else "⚠ I couldn't find that note."
             "quiz", "suggest", "translator" -> { onUi(a.optString("type"), a); "" }
+            "bill_add" -> {
+                val next = parseTime(a.optString("next")) ?: return "⚠ When is the next payment due?"
+                Money.addBill(ctx, a.optString("name"), a.optDouble("amount", 0.0), a.optString("cycle", "monthly"), next, a.optString("category", "Bills"), a.optInt("remind_days", 2))
+                "💳 Tracking ${a.optString("name")}: ${Data.money(a.optDouble("amount", 0.0))} ${a.optString("cycle", "monthly")}, next " + SimpleDateFormat("EEE d MMM", Locale.ENGLISH).format(Date(next))
+            }
+            "bill_paid" -> Money.payBill(ctx, a.optString("name"))?.let {
+                "✅ ${it.optString("name")} paid and logged. Next due " + SimpleDateFormat("EEE d MMM", Locale.ENGLISH).format(Date(it.optLong("next")))
+            } ?: "⚠ I couldn't find that bill."
+            "bill_remove" -> Money.bills(ctx).find { it.optString("name").contains(a.optString("name"), true) }?.let { Money.removeBill(ctx, it.optLong("id")); "🗑 Stopped tracking ${it.optString("name")}" } ?: "⚠ I couldn't find that bill."
+            "income_add" -> {
+                val amt = a.optDouble("amount", 0.0); if (amt <= 0) return "⚠ How much was it?"
+                Money.addIncome(ctx, amt, a.optString("source"), parseTime(a.optString("date")) ?: System.currentTimeMillis())
+                "💰 Income logged: ${Data.money(amt)} · ${a.optString("source").ifBlank { "Income" }}"
+            }
+            "iou_add" -> {
+                val amt = a.optDouble("amount", 0.0); if (amt <= 0) return "⚠ How much was it?"
+                Money.addIou(ctx, a.optString("person"), amt, a.optString("direction", "lent"), a.optString("note"))
+                if (a.optString("direction") == "borrowed") "📝 You owe ${a.optString("person")} ${Data.money(amt)}" else "📝 ${a.optString("person")} owes you ${Data.money(amt)}"
+            }
+            "iou_settle" -> { val n = Money.settle(ctx, a.optString("person")); if (n > 0) "🤝 Settled up with ${a.optString("person")}" else "⚠ Nothing open with ${a.optString("person")}." }
+            "split" -> {
+                val people = a.optJSONArray("people")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList()
+                val shares = HashMap<String, Double>()
+                a.optJSONObject("shares")?.let { o -> o.keys().forEach { k -> shares[k] = o.optDouble(k) } }
+                Money.split(ctx, a.optString("title", "Split bill"), a.optDouble("total", 0.0), people, a.optBoolean("include_me", true), shares, a.optString("category", "Food"))
+            }
+            "goal_add" -> {
+                Money.addGoal(ctx, a.optString("name"), a.optDouble("target", 0.0), parseTime(a.optString("deadline")) ?: 0L)
+                "🎯 New goal: ${a.optString("name")} · ${Data.money(a.optDouble("target", 0.0))}"
+            }
+            "goal_save" -> Money.addToGoal(ctx, a.optString("name"), a.optDouble("amount", 0.0))?.let {
+                "🎯 ${it.optString("name")}: ${Data.money(it.optDouble("saved"))} of ${Data.money(it.optDouble("target"))} (${(100 * it.optDouble("saved") / it.optDouble("target").coerceAtLeast(1.0)).toInt()}%)"
+            } ?: "⚠ I couldn't find that goal."
+            "medicine_add" -> {
+                Money.addMedicine(ctx, a.optString("name"), a.optInt("pills", 30), a.optDouble("per_day", 1.0), a.optInt("refill_days", 5))
+                "💊 Tracking ${a.optString("name")}: ${a.optInt("pills", 30)} left, I'll warn you ${a.optInt("refill_days", 5)} days before they run out"
+            }
+            "medicine_refill" -> Money.refill(ctx, a.optString("name"), a.optInt("pills", 30))?.let { "💊 ${it.optString("name")} refilled: ${Money.pillsLeft(it)} left" } ?: "⚠ I couldn't find that medicine."
+            "habit_add" -> {
+                val days = a.optJSONArray("days")?.let { arr -> (0 until arr.length()).map { arr.optInt(it) } } ?: emptyList()
+                val remind = a.optJSONArray("remind")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList()
+                Habits.add(ctx, a.optString("name"), a.optString("emoji"), a.optString("kind", "build"), a.optInt("target", 1), days, remind)
+                "${a.optString("emoji").ifBlank { "✅" }} New habit: ${a.optString("name")}" + (if (remind.isNotEmpty()) " · reminders at ${remind.joinToString()}" else "")
+            }
+            "habit_done" -> Habits.find(ctx, a.optString("name"))?.let { h ->
+                val n = Habits.mark(ctx, h.optLong("id"), a.optInt("count", 1))
+                "🔥 ${h.optString("name")}: $n/${h.optInt("target", 1)} today · streak ${Habits.streak(ctx, h)}"
+            } ?: "⚠ I couldn't find that habit."
+            "habit_slip" -> Habits.find(ctx, a.optString("name"))?.let { h -> Habits.mark(ctx, h.optLong("id"), 1); "💙 Logged. A slip isn't a failure; your new streak starts tomorrow." } ?: "⚠ I couldn't find that habit."
+            "habit_remove" -> Habits.find(ctx, a.optString("name"))?.let { h -> Habits.remove(ctx, h.optLong("id")); "🗑 Removed habit: ${h.optString("name")}" } ?: "⚠ I couldn't find that habit."
             "cancel_reminder" -> {
                 val id = a.optInt("id")
                 Scheduler.cancelReminder(ctx, id)
@@ -485,7 +543,23 @@ Actions you can use (only when the user wants something done):
 - {"type":"translator","from":"en-IN","to":"hi-IN"}   (opens live two-way voice translator; BCP-47 codes)
 - {"type":"suggest","items":["...","..."]}   (2-3 short follow-up questions the user might tap next; add these at the end of most helpful answers)
 
+MONEY & HABITS:
+- {"type":"bill_add","name":"Netflix","amount":649,"cycle":"monthly","next":"2026-12-28","category":"Bills","remind_days":2}   (cycles: weekly, fortnightly, monthly, quarterly, yearly; for subscriptions, rent, EMIs, SIPs, insurance)
+- {"type":"bill_paid","name":"Netflix"} / {"type":"bill_remove","name":"Netflix"}
+- {"type":"income_add","amount":50000,"source":"Salary","date":"2026-12-01"}
+- {"type":"iou_add","person":"Rahul","amount":500,"direction":"lent","note":"movie"}   (direction "lent" = they owe the user; "borrowed" = the user owes them)
+- {"type":"iou_settle","person":"Rahul"}   (for a settle-up reminder, also draft a polite whatsapp message with contact)
+- {"type":"split","title":"Dinner","total":2400,"people":["Rahul","Amit"],"include_me":true,"shares":{},"category":"Food"}   (equal by default; "shares" for unequal amounts per person; from a receipt photo you may set item-wise shares)
+- {"type":"goal_add","name":"Goa trip","target":30000,"deadline":"2027-03-01"} / {"type":"goal_save","name":"Goa trip","amount":2000}
+- {"type":"medicine_add","name":"Vitamin D","pills":30,"per_day":1,"refill_days":5} / {"type":"medicine_refill","name":"Vitamin D","pills":30}   (refill tracking only; never give dosing advice)
+- {"type":"habit_add","name":"Drink water","emoji":"💧","kind":"build","target":8,"days":[],"remind":["10:00","14:00","18:00"]}   (kind "build" or "quit"; days = Calendar weekdays 1=Sun..7=Sat, empty = every day; target = times per day)
+- {"type":"habit_done","name":"Drink water","count":1} / {"type":"habit_slip","name":"Smoking"} / {"type":"habit_remove","name":"..."}
+Be encouraging about habits, never guilt-tripping. For money questions give facts and options, not investment advice.
+
 LOOKUPS (the app fetches the data and asks you again; write nothing before <<ACTIONS>> when you use them):
+- {"type":"calc","kind":"emi","principal":500000,"rate":9.5,"months":60}   (ALWAYS use calc for numbers: kinds emi, sip {monthly,rate,months}, gst {amount,rate,inclusive}, split {amount,people,tip}, currency {amount,from,to} with live rates)
+- {"type":"money_query"}   (bills, income, lent/borrowed, goals, medicines in detail)
+- {"type":"habits_query"}   (habit streaks and the last 14 days)
 - web_lookup (see above)
 - {"type":"notes_search","query":"wifi password"}   (search the user's saved notes)
 - {"type":"calendar_query","from":"2026-12-22","to":"2026-12-28"}   (events beyond today and tomorrow)
@@ -507,8 +581,10 @@ Rules:
 
         val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing",
             "calendar_add", "calendar_move", "todo_add", "todo_done", "todo_remove", "expense_add", "set_budget",
-            "note_add", "note_delete", "quiz", "suggest", "translator")
+            "note_add", "note_delete", "quiz", "suggest", "translator",
+            "bill_add", "bill_paid", "bill_remove", "income_add", "iou_add", "iou_settle", "split", "goal_add", "goal_save",
+            "medicine_add", "medicine_refill", "habit_add", "habit_done", "habit_slip", "habit_remove")
 
-        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query", "read_url")
+        val LOOKUPS = setOf("web_lookup", "notes_search", "calendar_query", "expenses_query", "read_url", "calc", "money_query", "habits_query")
     }
 }

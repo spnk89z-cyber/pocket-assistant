@@ -13,7 +13,7 @@ android {
         targetSdk = 34
         // GitHub passes its build number, so the app can tell when a newer build exists
         versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 8
-        versionName = "3.1"
+        versionName = "3.2"
     }
 
     buildTypes {

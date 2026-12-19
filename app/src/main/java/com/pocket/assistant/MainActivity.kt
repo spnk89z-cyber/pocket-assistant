@@ -83,6 +83,13 @@ class MainActivity : FragmentActivity() {
     var showNotes by mutableStateOf(false)
     var showToday by mutableStateOf(false)
     var showChats by mutableStateOf(false)
+    var showBills by mutableStateOf(false)
+    var showPeople by mutableStateOf(false)
+    var showGoals by mutableStateOf(false)
+    var showHabits by mutableStateOf(false)
+    var showMeds by mutableStateOf(false)
+    var showCalc by mutableStateOf(false)
+    var showBackup by mutableStateOf(false)
     var dataTick by mutableIntStateOf(0)          // bump to refresh lists, expenses, notes
     var theme by mutableStateOf("system")
     var assistantName by mutableStateOf("Pocket")
@@ -124,6 +131,13 @@ class MainActivity : FragmentActivity() {
         val heard = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         if (res.resultCode == RESULT_OK && !heard.isNullOrBlank()) onHeard(heard) else { dictating = false; if (voice != VoiceState.Off) endVoice() }
     }
+    private val exportDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        uri?.let { writeTo(it, Backup.export(this), "Backup saved ✅") }
+    }
+    private val exportCsv = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        uri?.let { writeTo(it, Backup.expensesCsv(this), "Expenses exported ✅") }
+    }
+    private val importDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { restoreFrom(it) } }
     private val captureUri: Uri get() = Uri.parse("content://${CaptureProvider.AUTHORITY}/capture.jpg")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -148,6 +162,7 @@ class MainActivity : FragmentActivity() {
         setContent { PocketApp(this) }
         refreshLocation()
         Alerts.schedule(this)
+        Habits.scheduleAll(this)
         checkUpdates(false)
 
         if (Prefs.apiKey(this).isBlank()) showSettings = true
@@ -655,6 +670,30 @@ class MainActivity : FragmentActivity() {
     fun setSmart(key: String, on: Boolean) {
         Smart.set(this, key, on); dataTick++
         if (key == Smart.UPDATES && on) checkUpdates(true)
+    }
+
+    // ---------- Backup ----------
+
+    fun backupNow() { showBackup = false; exportDoc.launch("pocket-backup-" + java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date()) + ".json") }
+    fun exportCsvNow() { showBackup = false; exportCsv.launch("pocket-expenses.csv") }
+    fun restoreNow() { showBackup = false; importDoc.launch(arrayOf("application/json", "text/plain", "*/*")) }
+
+    private fun writeTo(uri: Uri, text: String, done: String) {
+        try { contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }; toast(done) } catch (e: Exception) { toast("Couldn't save the file.") }
+    }
+
+    private fun restoreFrom(uri: Uri) {
+        try {
+            val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return
+            val n = Backup.restore(this, text)
+            messages.clear(); restoreChat()
+            loadAgents(); loadMemory()
+            theme = Data.theme(this); assistantName = Data.assistantName(this)
+            fast = Prefs.fast(this); speakReplies = Store.speak(this)
+            Scheduler.restoreAll(this); Habits.scheduleAll(this)
+            dataTick++
+            toast("Restored $n items ✅")
+        } catch (e: Exception) { toast("That doesn't look like a Pocket Assistant backup.") }
     }
 
     // ---------- Lock ----------

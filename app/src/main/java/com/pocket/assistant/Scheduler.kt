@@ -325,6 +325,6 @@ class BriefingJob : JobService() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) Scheduler.restoreAll(ctx)
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) { Scheduler.restoreAll(ctx); Habits.scheduleAll(ctx) }
     }
 }
