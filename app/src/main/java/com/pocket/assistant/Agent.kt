@@ -2,13 +2,20 @@ package com.pocket.assistant
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.AlarmClock
+import android.provider.CalendarContract
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * Runs one task: looks at the screen, asks Gemini for the next step, does it, and repeats.
- * Risky taps (send, pay, delete, post...) always need the user's "Yes" on screen.
+ * Sends the chat to Gemini, which answers and may ask for phone actions.
+ * Actions use normal Android features: alarms and timers are set directly; anything that
+ * sends, calls or saves opens the right app pre-filled so YOU tap the final button.
  */
 class Agent(
     private val ctx: Context,
@@ -17,156 +24,217 @@ class Agent(
 ) {
     @Volatile var stopped = false
 
-    fun run(task: String, recentChat: String) {
+    /** history: earlier (who, text) pairs, oldest first, not including [task]. */
+    fun run(task: String, history: List<Pair<String, String>>) {
         thread(name = "agent") {
-            val svc = AssistantService.instance
-            var actedOnPhone = false
             try {
-                if (svc == null) {
-                    chatOnly(task, recentChat)
-                } else {
-                    actedOnPhone = loop(svc, task, recentChat)
+                // Merge back-to-back messages from the same side; Gemini expects user/model turns.
+                val turns = ArrayList<Pair<String, String>>()
+                for ((who, text) in history.takeLast(16) + ("user" to task)) {
+                    val role = if (who == "user") "user" else "model"
+                    if (turns.isNotEmpty() && turns.last().first == role) {
+                        turns[turns.size - 1] = role to (turns.last().second + "\n" + text.take(1500))
+                    } else turns.add(role to text.take(1500))
                 }
+                while (turns.isNotEmpty() && turns.first().first != "user") turns.removeAt(0)
+                val contents = JSONArray()
+                for ((role, text) in turns) contents.put(Gemini.turn(role, text))
+
+                val system = SYSTEM +
+                    "\n\nNow: " + SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date()) +
+                    "\nInstalled apps: " + installedApps().take(2500)
+
+                val raw = Gemini.generate(ctx, system, contents, true)
+                if (stopped) { say("Stopped."); return@thread }
+
+                val reply = parse(raw)
+                val message = reply.optString("message").trim()
+                if (message.isNotEmpty()) say(message)
+
+                val actions = reply.optJSONArray("actions") ?: JSONArray()
+                var openedScreen = false
+                for (i in 0 until actions.length()) {
+                    val a = actions.optJSONObject(i) ?: continue
+                    val opensScreen = a.optString("type") !in setOf("set_alarm", "set_timer")
+                    if (opensScreen && openedScreen) {
+                        say("(I can open one app at a time. Ask me again for the next step.)")
+                        break
+                    }
+                    val done = perform(a)
+                    say(done)
+                    if (opensScreen && !done.startsWith("⚠")) openedScreen = true
+                }
+                if (message.isEmpty() && actions.length() == 0) say("Done.")
             } catch (e: Exception) {
                 say("⚠ ${e.message ?: "Something went wrong."}")
             } finally {
-                svc?.hideStop()
-                if (actedOnPhone) bringAppBack()
                 onFinish()
             }
         }
     }
 
-    private fun chatOnly(task: String, recentChat: String) {
-        val prompt = if (recentChat.isBlank()) task else "Recent conversation:\n$recentChat\n\nUser: $task"
-        say(Gemini.generate(ctx, CHAT_SYSTEM, JSONArray().put(Gemini.turn("user", prompt)), false))
+    // ---------- Actions ----------
+
+    private fun perform(a: JSONObject): String = try {
+        when (a.optString("type")) {
+            "set_alarm" -> {
+                val i = Intent(AlarmClock.ACTION_SET_ALARM)
+                    .putExtra(AlarmClock.EXTRA_HOUR, a.optInt("hour", 7))
+                    .putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute", 0))
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "Pocket Assistant"))
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                start(i)
+                "⏰ Alarm set for %d:%02d".format(a.optInt("hour", 7), a.optInt("minute", 0))
+            }
+            "set_timer" -> {
+                val secs = a.optInt("seconds", 60).coerceIn(1, 86_399)
+                start(Intent(AlarmClock.ACTION_SET_TIMER)
+                    .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "Timer"))
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                "⏱ Timer started: ${formatSecs(secs)}"
+            }
+            "open_app" -> {
+                val name = a.optString("name")
+                val label = openApp(name)
+                if (label != null) "▶ Opening $label" else "⚠ I couldn't find an app called \"$name\"."
+            }
+            "open_url" -> {
+                start(Intent(Intent.ACTION_VIEW, Uri.parse(a.optString("url"))))
+                "🔗 Opening link"
+            }
+            "web_search" -> {
+                val q = Uri.encode(a.optString("query"))
+                start(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q")))
+                "🔎 Searching the web"
+            }
+            "maps" -> {
+                val q = Uri.encode(a.optString("place"))
+                val uri = if (a.optBoolean("navigate")) "google.navigation:q=$q" else "geo:0,0?q=$q"
+                try { start(Intent(Intent.ACTION_VIEW, Uri.parse(uri))) }
+                catch (e: Exception) { start(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/search/?api=1&query=$q"))) }
+                "🗺 Opening maps"
+            }
+            "dial" -> {
+                start(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(a.optString("number")))))
+                "📞 Number ready in the dialer. Tap call when you're ready."
+            }
+            "sms" -> {
+                start(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(a.optString("number"))))
+                    .putExtra("sms_body", a.optString("text")))
+                "💬 Message ready. Check it and tap send yourself."
+            }
+            "whatsapp" -> {
+                val number = a.optString("number").filter { it.isDigit() }
+                val text = a.optString("text")
+                if (number.isNotEmpty()) {
+                    start(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$number?text=" + Uri.encode(text))))
+                } else {
+                    start(Intent(Intent.ACTION_SEND).setType("text/plain").setPackage("com.whatsapp")
+                        .putExtra(Intent.EXTRA_TEXT, text))
+                }
+                "🟢 WhatsApp message ready. Pick the chat if asked, then tap send yourself."
+            }
+            "email" -> {
+                start(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + a.optString("to")))
+                    .putExtra(Intent.EXTRA_SUBJECT, a.optString("subject"))
+                    .putExtra(Intent.EXTRA_TEXT, a.optString("body")))
+                "✉ Email ready. Check it and tap send yourself."
+            }
+            "calendar_event" -> {
+                val i = Intent(Intent.ACTION_INSERT).setData(CalendarContract.Events.CONTENT_URI)
+                    .putExtra(CalendarContract.Events.TITLE, a.optString("title"))
+                    .putExtra(CalendarContract.Events.EVENT_LOCATION, a.optString("location"))
+                    .putExtra(CalendarContract.Events.DESCRIPTION, a.optString("notes"))
+                val begin = parseTime(a.optString("start"))
+                val finish = parseTime(a.optString("end"))
+                if (begin != null) i.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+                if (finish != null) i.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, finish)
+                start(i)
+                "📅 Event ready in your calendar. Tap save to keep it."
+            }
+            "share" -> {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, a.optString("text"))
+                start(Intent.createChooser(send, "Share with"))
+                "📤 Choose where to share it."
+            }
+            else -> "⚠ I don't know how to do \"${a.optString("type")}\" yet."
+        }
+    } catch (e: Exception) {
+        "⚠ That didn't work on this phone (${e.javaClass.simpleName})."
     }
 
-    private fun loop(svc: AssistantService, task: String, recentChat: String): Boolean {
-        svc.showStop { stopped = true }
-        val history = StringBuilder()
-        val apps = svc.installedApps().take(3000)
-        var acted = false
+    private fun start(i: Intent) {
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(i)
+    }
 
-        for (step in 1..MAX_STEPS) {
-            if (stopped) { say("Stopped."); return acted }
-            Thread.sleep(if (step == 1) 300L else 1500L)
+    private fun parseTime(s: String): Long? = try {
+        if (s.isBlank()) null else SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(s)?.time
+    } catch (e: Exception) { null }
 
-            val screen = svc.screenDump()
-            val prompt = buildString {
-                if (recentChat.isNotBlank()) append("RECENT CHAT:\n$recentChat\n\n")
-                append("TASK: $task\n\n")
-                append("INSTALLED APPS: $apps\n\n")
-                append("STEPS SO FAR:\n").append(if (history.isEmpty()) "(none)\n" else history).append("\n")
-                append("CURRENT SCREEN:\n$screen\n")
-                append("Reply with the single next action as JSON.")
-            }
-            val raw = Gemini.generate(ctx, AGENT_SYSTEM, JSONArray().put(Gemini.turn("user", prompt)), true)
-            if (stopped) { say("Stopped."); return acted }
+    private fun formatSecs(s: Int): String {
+        val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
+        return listOfNotNull(if (h > 0) "${h}h" else null, if (m > 0) "${m}m" else null, if (sec > 0) "${sec}s" else null)
+            .joinToString(" ")
+    }
 
-            val a = parse(raw)
-            val action = a.optString("action")
-            val id = a.optInt("id", -1)
-            var result: String
+    private fun openApp(name: String): String? {
+        val pm = ctx.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val wanted = name.trim().lowercase()
+        if (wanted.isEmpty()) return null
+        fun label(r: android.content.pm.ResolveInfo) = r.loadLabel(pm).toString()
+        val best = apps.firstOrNull { label(it).lowercase() == wanted }
+            ?: apps.firstOrNull { label(it).lowercase().startsWith(wanted) }
+            ?: apps.firstOrNull { label(it).lowercase().contains(wanted) }
+            ?: return null
+        val intent = pm.getLaunchIntentForPackage(best.activityInfo.packageName) ?: return null
+        start(intent)
+        return label(best)
+    }
 
-            when (action) {
-                "reply", "done" -> { say(a.optString("message", "Done.")); return acted }
-                "ask_user" -> { say("❓ " + a.optString("question", "What should I do next?")); return acted }
-
-                "open_app" -> {
-                    val name = a.optString("name")
-                    val opened = svc.openApp(name)
-                    result = if (opened != null) "opened $opened" else "no app called \"$name\""
-                    if (opened != null) say("▶ Opening $opened")
-                    acted = true
-                }
-                "tap" -> {
-                    val label = svc.labelOf(id)
-                    if (RISKY.containsMatchIn(label) || a.optBoolean("needs_confirmation")) {
-                        say("⏸ Waiting for your OK: tap \"$label\"")
-                        if (!svc.askConfirm(a.optString("confirm_text").ifBlank { "Tap \"$label\"" })) {
-                            say("You said no, so I stopped there."); return acted
-                        }
-                    }
-                    result = if (svc.tap(id)) "tapped [$id] \"$label\"" else "could not tap [$id]"
-                    acted = true
-                }
-                "type" -> {
-                    val text = a.optString("text")
-                    result = if (svc.isPassword(id) || looksSecret(text)) {
-                        say("🔒 I don't type passwords, OTPs or card numbers. Please enter that yourself, then ask me to continue.")
-                        return acted
-                    } else if (svc.type(id, text)) "typed \"$text\" into [$id]" else "could not type into [$id]"
-                    acted = true
-                }
-                "scroll" -> {
-                    val down = a.optString("direction", "down") != "up"
-                    result = if (svc.scroll(id, down)) "scrolled ${if (down) "down" else "up"}" else "could not scroll"
-                    acted = true
-                }
-                "back" -> { svc.back(); result = "pressed back"; acted = true }
-                "home" -> { svc.home(); result = "went to home screen"; acted = true }
-                "wait" -> { Thread.sleep(2500); result = "waited" }
-                else -> result = "unknown action \"$action\" (use one from the list)"
-            }
-            history.append("$step. ${a.optString("thought").take(120)} -> $result\n")
-        }
-        say("I've used $MAX_STEPS steps without finishing, so I stopped. Try splitting the task into smaller ones.")
-        return acted
+    private fun installedApps(): String {
+        val pm = ctx.packageManager
+        return pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(pm).toString() }.distinct().sorted().joinToString(", ")
     }
 
     private fun parse(raw: String): JSONObject {
         val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
         return try {
-            val start = cleaned.indexOf('{'); val end = cleaned.lastIndexOf('}')
-            JSONObject(if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned)
-        } catch (e: Exception) {
-            JSONObject().put("action", "reply").put("message", raw)
+            val s = cleaned.indexOf('{'); val e = cleaned.lastIndexOf('}')
+            JSONObject(if (s >= 0 && e > s) cleaned.substring(s, e + 1) else cleaned)
+        } catch (ex: Exception) {
+            JSONObject().put("message", raw)
         }
     }
 
-    private fun looksSecret(text: String): Boolean {
-        val digits = text.filter { it.isDigit() }
-        return Regex("^\\d{4,8}$").matches(text.trim()) || digits.length in 13..19 && digits.length >= text.trim().length - 4
-    }
-
-    private fun bringAppBack() {
-        val i = Intent(ctx, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        ctx.startActivity(i)
-    }
-
     companion object {
-        const val MAX_STEPS = 30
+        const val SYSTEM = """You are Pocket Assistant, a friendly, practical personal assistant on the user's Android phone. Be clear and brief; use short lists when helpful.
 
-        val RISKY = Regex(
-            "\\b(send|pay|payment|buy|purchase|order|checkout|confirm|delete|remove|transfer|post|publish|submit|book|subscribe|install|uninstall|allow|call|share|block|report|unfollow|sign out|log out)\\b",
-            RegexOption.IGNORE_CASE
-        )
+Always reply with ONE JSON object:
+{"message": "what you say to the user", "actions": [ ...zero or more actions... ]}
 
-        const val CHAT_SYSTEM = """You are Pocket Assistant, a friendly, practical personal assistant on the user's Android phone. Answer clearly and briefly. Phone control is currently OFF, so you cannot tap or open apps. If the user asks you to do something on the phone, tell them to tap the "Phone control" button at the top and switch on Pocket Assistant in Accessibility settings."""
-
-        const val AGENT_SYSTEM = """You are Pocket Assistant, an agent that operates the user's Android phone to finish their TASK.
-Each turn you get the TASK, the steps so far and the CURRENT SCREEN as a numbered list like [7] Button "Send" (tap).
-Reply with ONLY one JSON object for the single next action:
-{"thought": "short reason", "action": "...", ...fields}
-
-Actions:
-- {"action":"reply","message":"..."}  answer without touching the phone (questions, chat, advice). Use this if the task needs no phone action.
-- {"action":"open_app","name":"WhatsApp"}  open an installed app by name. Prefer this over hunting on the home screen.
-- {"action":"tap","id":7,"needs_confirmation":false,"confirm_text":""}
-- {"action":"type","id":3,"text":"hello"}  types into an editable field (replaces its text).
-- {"action":"scroll","id":5,"direction":"down"}  id may be -1 to scroll the main list.
-- {"action":"back"} / {"action":"home"} / {"action":"wait"}
-- {"action":"ask_user","question":"..."}  when you need information or a choice from the user.
-- {"action":"done","message":"..."}  task finished; summarise what you did or found.
+Actions you can use (only when the user wants something done):
+- {"type":"set_alarm","hour":7,"minute":30,"label":"Gym"}   (24-hour clock; set directly)
+- {"type":"set_timer","seconds":1500,"label":"Focus"}        (set directly)
+- {"type":"open_app","name":"YouTube"}
+- {"type":"open_url","url":"https://..."}
+- {"type":"web_search","query":"..."}
+- {"type":"maps","place":"...","navigate":false}
+- {"type":"dial","number":"+91..."}          (opens dialer; user taps call)
+- {"type":"sms","number":"+91...","text":"..."}       (opens composer; user taps send)
+- {"type":"whatsapp","number":"91XXXXXXXXXX","text":"..."}   (number optional; user picks chat and taps send)
+- {"type":"email","to":"...","subject":"...","body":"..."}   (user taps send)
+- {"type":"calendar_event","title":"...","start":"2026-12-20T15:00","end":"2026-12-20T16:00","location":"","notes":""}  (user taps save)
+- {"type":"share","text":"..."}
 
 Rules:
-- Before any tap that sends a message, pays, buys, books, deletes, posts, calls, shares or changes an account setting, set "needs_confirmation": true and put a clear one-line description in "confirm_text" (e.g. "Send 'Running late' to Mom on WhatsApp").
-- Never type passwords, OTP codes, PINs, card or bank numbers. Use ask_user to have the user enter them.
-- Never install apps, grant permissions or change security settings.
-- Only do what the task asks. Do not reply to or forward messages unless asked.
-- If the screen does not change after the same action twice, try another way; if still stuck, use ask_user.
-- When reading information for the user, include the actual details in the done message."""
+- You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. If asked, say so plainly and offer what you can do instead.
+- Only one action that opens an app per reply (alarms and timers can be several).
+- If a needed detail is missing (a phone number, a time), ask in "message" with no actions.
+- Never ask for or handle passwords, OTPs, PINs or card numbers.
+- Do not invent phone numbers or email addresses."""
     }
 }

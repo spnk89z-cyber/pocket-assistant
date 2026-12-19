@@ -1,30 +1,26 @@
 # Pocket Assistant
 
-A free personal-assistant app for Android. You can chat with it, and once you switch on phone control it opens apps, taps, types and scrolls to finish tasks for you. You can also save tasks you repeat as one-tap "agents".
+A free personal-assistant app for Android, powered by Google's free Gemini API. It chats, plans and writes for you. It can also set alarms and timers, open apps, links and maps, and get messages, WhatsApp chats, emails, calls and calendar events ready, so you only tap the final button.
+
+It does **not** use Accessibility. That means it can't read the screen or tap inside other apps, but it installs without Play Protect's sensitive-permission block.
 
 ## Get the app (no computer needed)
 
-1. Every time code is pushed here, GitHub builds the app automatically (see the **Actions** tab).
-2. When the build turns green, open **Releases** on this repository's main page.
-3. Tap **PocketAssistant.apk** to download it, then open it. If Android asks, allow your browser to "install unknown apps".
+1. Every push builds the app automatically (see the **Actions** tab).
+2. When the build is green, open **Releases** and tap **PocketAssistant.apk** to download it.
+3. Open the file to install. If Android asks, allow your browser to install unknown apps.
 
 ## First-time setup
 
-1. **Free AI key:** open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
-2. **Phone control:** tap **Control: OFF**. Android opens Accessibility settings. Find **Pocket Assistant phone control** (sometimes under "Downloaded apps" or "Installed apps") and switch it on.
-   - On Android 13 and newer, sideloaded apps may be blocked at first. Go to Settings > Apps > Pocket Assistant, open the ⋮ menu, tap **Allow restricted settings**, then try again.
+Open https://aistudio.google.com/apikey, sign in with Google, then tap **Create API key** and copy it. In the app, tap **Settings**, paste the key and tap **Save**.
 
 ## Using it
 
-- Type a question to chat, or give it a task, e.g. "Open WhatsApp and tell me my unread messages", or "Set an alarm for 6:30 AM".
-- A red **Stop assistant** button floats on screen while it works. Tap it any time.
-- Before it sends, pays, deletes, posts or calls, a **Yes / No** box appears at the bottom of the screen.
-- It never types passwords, OTPs or card numbers. You enter those yourself, then tell it to continue.
-- **Agents:** tap one above the chat to run it. Tap **+ Agent** to make a new one, and long-press an agent to edit or delete it.
+- Chat normally, or ask it to do something: "Wake me at 6:30", "25 minute timer", "WhatsApp 9198XXXXXXXX that I'm running late", "Add dentist tomorrow 5pm to my calendar", "Directions to Phoenix Mall".
+- **Agents:** saved one-tap tasks above the chat. Tap **+ Agent** to add one, and long-press one to edit or delete it.
 
 ## Limits
 
-- The Gemini free tier allows only a few requests per minute, and each task step uses one. Long tasks can hit the limit, so wait a minute and try again.
-- Some apps (banking, some games, secure screens) hide their content from accessibility tools, so the assistant can't see or control them.
-- If you see "model not found", open Settings and try another model name, such as `gemini-flash-lite-latest`.
-- On the free tier, Google may use what you send to improve its products. Avoid very private tasks.
+- The Gemini free tier allows only a few requests per minute. If you see "Free limit reached", wait a minute.
+- If you see "model not found", open Settings and try `gemini-flash-lite-latest`.
+- On the free tier, Google may use what you send to improve its products. Avoid very private details.

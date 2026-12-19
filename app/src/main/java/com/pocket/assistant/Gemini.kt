@@ -26,9 +26,9 @@ object Prefs {
     fun saveAgents(ctx: Context, a: JSONArray) { p(ctx).edit().putString("agents", a.toString()).apply() }
 
     private fun defaultAgents() = JSONArray()
-        .put(JSONObject().put("name", "Morning alarm").put("task", "Open the Clock app and set an alarm for 7:00 AM."))
-        .put(JSONObject().put("name", "WhatsApp unread").put("task", "Open WhatsApp and tell me which chats have unread messages and what they say. Do not reply to anything."))
-        .put(JSONObject().put("name", "Check Gmail").put("task", "Open Gmail and summarise the 5 newest emails in my inbox. Do not open attachments or reply."))
+        .put(JSONObject().put("name", "Morning alarm").put("task", "Set an alarm for 7:00 AM labelled Wake up."))
+        .put(JSONObject().put("name", "Focus 25 min").put("task", "Start a 25 minute timer labelled Focus, and give me one short tip for staying focused."))
+        .put(JSONObject().put("name", "Plan my day").put("task", "Help me plan today. Ask me what I need to get done, then turn it into a simple time-blocked schedule. Offer to set alarms for the key times."))
 
     const val DEFAULT_MODEL = "gemini-flash-latest"
 }

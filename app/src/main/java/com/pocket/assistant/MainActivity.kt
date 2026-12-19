@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -28,7 +27,6 @@ class MainActivity : Activity() {
     private lateinit var scroller: ScrollView
     private lateinit var input: EditText
     private lateinit var sendBtn: Button
-    private lateinit var controlBtn: Button
     private lateinit var agentRow: LinearLayout
 
     private val chat = ArrayList<Pair<String, String>>()   // (who, text)
@@ -57,10 +55,6 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 18f
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        controlBtn = smallButton("Phone control") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        top.addView(controlBtn)
         top.addView(smallButton("Settings") { showSettings() })
         top.addView(smallButton("Clear") { chat.clear(); messages.removeAllViews() })
         root.addView(top)
@@ -104,14 +98,8 @@ class MainActivity : Activity() {
 
         setContentView(root)
         refreshAgents()
-        addBubble("assistant", "Hi! I'm your Pocket Assistant.\n\n• Chat with me any time.\n• Tap \"Phone control\" and switch me on in Accessibility so I can open apps, tap and type for you.\n• Tap a saved agent above to run it, or \"+ Agent\" to make your own.\n\nI always ask before sending, paying, deleting or posting, and I never type passwords or OTPs.")
+        addBubble("assistant", remember = false, text = "Hi! I'm your Pocket Assistant.\n\n• Ask me anything, or ask me to plan, write or explain.\n• I can set alarms and timers, open apps, links and maps, and get messages, emails, calls and calendar events ready for you.\n• Tap a saved agent above to run it, or \"+ Agent\" to make your own (long-press one to edit it).\n\nFor messages, calls and events, I fill everything in and you tap the final send, call or save button.")
         if (Prefs.apiKey(this).isBlank()) showSettings()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        val on = AssistantService.instance != null
-        controlBtn.text = if (on) "Control: ON" else "Control: OFF"
     }
 
     private fun smallButton(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -136,8 +124,9 @@ class MainActivity : Activity() {
 
     private fun startTask(shown: String, task: String) {
         if (running != null) return
-        addBubble("user", shown)
-        val recent = chat.dropLast(1).takeLast(10).joinToString("\n") { "${it.first}: ${it.second.take(400)}" }
+        val history = chat.toList()
+        addBubble("user", shown, remember = false)
+        chat.add("user" to task)
         val agent = Agent(
             applicationContext,
             say = { msg -> runOnUiThread { addBubble("assistant", msg) } },
@@ -146,16 +135,16 @@ class MainActivity : Activity() {
         running = agent
         sendBtn.text = "Stop"
         addBubble("assistant", "…thinking")
-        agent.run(task, recent)
+        agent.run(task, history)
     }
 
-    private fun addBubble(who: String, text: String) {
+    private fun addBubble(who: String, text: String, remember: Boolean = true) {
         // Replace the "…thinking" placeholder with the first real reply
         if (messages.childCount > 0) {
             val last = messages.getChildAt(messages.childCount - 1)
             if (last.tag == "thinking") messages.removeView(last)
         }
-        if (text != "…thinking") chat.add(who to text)
+        if (remember && text != "…thinking") chat.add(who to text)
 
         val isUser = who == "user"
         val tv = TextView(this).apply {
