@@ -19,6 +19,10 @@ object Prefs {
     }
     fun setModel(ctx: Context, model: String) { p(ctx).edit().putString("model", model).apply() }
 
+    /** ⚡ Fast mode (default): the quick Flash-Lite model with minimal thinking. Smart: full Flash. */
+    fun fast(ctx: Context) = p(ctx).getBoolean("fast", true)
+    fun setFast(ctx: Context, on: Boolean) { p(ctx).edit().putBoolean("fast", on).apply() }
+
     fun modelCache(ctx: Context): Pair<Long, String> =
         p(ctx).getLong("models_at", 0L) to (p(ctx).getString("models", "") ?: "")
     fun setModelCache(ctx: Context, list: List<String>) {
@@ -46,7 +50,7 @@ object Prefs {
 /** A photo, screenshot or PDF sent along with a message. */
 class Attachment(val mime: String, val base64: String, val label: String)
 
-private class GeminiHttpError(val code: Int, message: String) : IOException(message)
+private class GeminiHttpError(val code: Int, message: String, val raw: String) : IOException(message)
 
 /** Talks to Google's Gemini API (free tier) over Wi-Fi or mobile data. */
 object Gemini {
@@ -60,69 +64,121 @@ object Gemini {
         return JSONObject().put("role", role).put("parts", parts)
     }
 
+    /** Models that reject the thinking setting (older ones); we stop sending it to them. */
+    private val noThinking = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    private fun thinkLevel(ctx: Context, model: String): String? =
+        if (model.contains("2.5") || model in noThinking) null else if (Prefs.fast(ctx)) "minimal" else "low"
+
     /**
-     * Sends the request. If the chosen model is retired (404), busy (503) or out of free
-     * requests (429), it automatically tries the next-newest free Flash model.
+     * Runs [block] with the best model. If a model is retired (404), busy (503) or out of free
+     * requests (429), it moves to the next-newest free model automatically.
      */
-    fun generate(ctx: Context, system: String, contents: JSONArray, wantJson: Boolean, timeoutMs: Int = 120_000): String {
+    private fun <T> withModels(ctx: Context, block: (key: String, model: String, think: String?) -> T): T {
         val key = Prefs.apiKey(ctx)
-        if (key.isBlank()) throw IOException("Add your free Gemini key first: tap ⚙.")
-        val chosen = Prefs.model(ctx)
-        val candidates = (listOf(chosen) + Models.fallbacks(ctx, key)).distinct().take(6)
+        if (key.isBlank()) throw IOException("Add your free Gemini key first: open ⚙ Settings.")
+        val user = Prefs.model(ctx)
+        val chosen = if (Prefs.fast(ctx) && user == Prefs.DEFAULT_MODEL) "gemini-flash-lite-latest" else user
+        val candidates = (listOf(chosen, user) + Models.fallbacks(ctx, key)).distinct().take(6)
 
         var last: GeminiHttpError? = null
         for (model in candidates) {
-            try {
-                val out = call(key, model, system, contents, wantJson, timeoutMs)
-                if (model != chosen && last?.code == 404) Prefs.setModel(ctx, model)   // old one was retired
-                return out
-            } catch (e: GeminiHttpError) {
-                last = e
-                if (e.code != 404 && e.code != 429 && e.code != 503) throw IOException(e.message)
+            for (attempt in 0..1) {
+                val think = if (attempt == 0) thinkLevel(ctx, model) else null
+                try {
+                    return block(key, model, think)
+                } catch (e: GeminiHttpError) {
+                    last = e
+                    if (e.code == 400 && think != null && e.raw.contains("think", ignoreCase = true)) {
+                        noThinking.add(model)      // retry this model without the thinking setting
+                        continue
+                    }
+                    if (e.code == 404 || e.code == 429 || e.code == 503) break   // try the next model
+                    throw IOException(e.message)
+                }
             }
         }
         throw IOException(last?.message ?: "Gemini isn't answering right now.")
     }
 
-    private fun call(key: String, model: String, system: String, contents: JSONArray, wantJson: Boolean, timeoutMs: Int): String {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-        val conn = url.openConnection() as HttpURLConnection
+    private fun open(key: String, model: String, system: String, contents: JSONArray, stream: Boolean,
+                     wantJson: Boolean, think: String?, timeoutMs: Int): HttpURLConnection {
+        val path = if (stream) "streamGenerateContent?alt=sse" else "generateContent"
+        val conn = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:$path").openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = minOf(20_000, timeoutMs)
+        conn.readTimeout = timeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("x-goog-api-key", key)
+        val body = JSONObject()
+        body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+        body.put("contents", contents)
+        val gen = JSONObject()
+        if (wantJson) gen.put("responseMimeType", "application/json")
+        if (think != null) gen.put("thinkingConfig", JSONObject().put("thinkingLevel", think))
+        if (gen.length() > 0) body.put("generationConfig", gen)
         try {
-            conn.requestMethod = "POST"
-            conn.connectTimeout = minOf(30_000, timeoutMs)
-            conn.readTimeout = timeoutMs
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("x-goog-api-key", key)
-
-            val body = JSONObject()
-            body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
-            body.put("contents", contents)
-            if (wantJson) body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) throw GeminiHttpError(code, friendlyError(code, text))
-
-            val candidates = JSONObject(text).optJSONArray("candidates")
-            if (candidates == null || candidates.length() == 0) throw IOException("Gemini gave no answer. Try rewording.")
-            val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
-                ?: throw IOException("Gemini gave an empty answer. Try rewording.")
-            val sb = StringBuilder()
-            for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
-                if (!part.optBoolean("thought")) sb.append(part.optString("text"))
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                conn.disconnect()
+                throw GeminiHttpError(code, friendlyError(code, err), err)
             }
-            return sb.toString().trim()
         } catch (e: java.net.UnknownHostException) {
             throw IOException("No internet. Check Wi-Fi or mobile data.")
-        } finally {
-            conn.disconnect()
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IOException("Gemini took too long to answer. Check your connection and try again.")
         }
+        return conn
     }
+
+    private fun textOf(o: JSONObject): String {
+        val parts = o.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.getJSONObject(i)
+            if (!part.optBoolean("thought")) sb.append(part.optString("text"))
+        }
+        return sb.toString()
+    }
+
+    /** One complete answer (used by the morning briefing). */
+    fun generate(ctx: Context, system: String, contents: JSONArray, wantJson: Boolean, timeoutMs: Int = 120_000): String =
+        withModels(ctx) { key, model, think ->
+            val conn = open(key, model, system, contents, false, wantJson, think, timeoutMs)
+            try {
+                val text = textOf(JSONObject(conn.inputStream.bufferedReader().use { it.readText() })).trim()
+                if (text.isEmpty()) throw IOException("Gemini gave an empty answer. Try rewording.")
+                text
+            } finally { conn.disconnect() }
+        }
+
+    /** Streams the answer: [onDelta] gets the full text so far, many times a second. */
+    fun stream(ctx: Context, system: String, contents: JSONArray, cancelled: () -> Boolean, onDelta: (String) -> Unit): String =
+        withModels(ctx) { key, model, think ->
+            val conn = open(key, model, system, contents, true, false, think, 90_000)
+            val acc = StringBuilder()
+            try {
+                conn.inputStream.bufferedReader().use { r ->
+                    while (true) {
+                        if (cancelled()) break
+                        val line = r.readLine() ?: break
+                        if (!line.startsWith("data:")) continue
+                        val json = line.removePrefix("data:").trim()
+                        if (json.isEmpty()) continue
+                        val o = try { JSONObject(json) } catch (e: Exception) { continue }
+                        val piece = textOf(o)
+                        if (piece.isNotEmpty()) { acc.append(piece); onDelta(acc.toString()) }
+                    }
+                }
+            } catch (e: java.net.SocketTimeoutException) {
+                if (acc.isEmpty()) throw IOException("Gemini took too long to answer. Try again.")
+            } finally { conn.disconnect() }
+            if (acc.isEmpty() && !cancelled()) throw IOException("Gemini gave an empty answer. Try rewording.")
+            acc.toString()
+        }
 
     private fun friendlyError(code: Int, body: String): String {
         val msg = try { JSONObject(body).optJSONObject("error")?.optString("message") ?: "" } catch (e: Exception) { "" }

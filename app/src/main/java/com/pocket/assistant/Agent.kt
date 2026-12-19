@@ -22,18 +22,21 @@ import kotlin.concurrent.thread
  */
 class Agent(
     private val ctx: Context,
-    private val say: (String) -> Unit,
-    private val onFinish: () -> Unit
+    private val onText: (String) -> Unit,      // the reply so far (streams in)
+    private val onAction: (String) -> Unit,    // result of a phone action, e.g. "⏰ Alarm set for 7:00"
+    private val onStatus: (String) -> Unit,    // "Thinking…", "Looking it up live…"
+    private val onDone: (String?) -> Unit      // null = OK, otherwise an error message
 ) {
     @Volatile var stopped = false
 
     /** history: earlier (who, text) pairs, oldest first, not including [task]. */
     fun run(task: String, history: List<Pair<String, String>>, files: List<Attachment> = emptyList()) {
         thread(name = "agent") {
+            var error: String? = null
             try {
                 // Merge back-to-back messages from the same side; Gemini expects user/model turns.
                 val turns = ArrayList<Pair<String, String>>()
-                for ((who, text) in history.takeLast(16) + ("user" to task)) {
+                for ((who, text) in history.takeLast(12) + ("user" to task)) {
                     val role = if (who == "user") "user" else "model"
                     if (turns.isNotEmpty() && turns.last().first == role) {
                         turns[turns.size - 1] = role to (turns.last().second + "\n" + text.take(1500))
@@ -42,61 +45,92 @@ class Agent(
                 while (turns.isNotEmpty() && turns.first().first != "user") turns.removeAt(0)
                 val contents = JSONArray()
                 for ((k, t) in turns.withIndex()) {
-                    // Attach photos / PDFs only to the newest message
                     contents.put(Gemini.turn(t.first, t.second, if (k == turns.size - 1) files else emptyList()))
                 }
 
                 val system = SYSTEM +
                     "\n\nNow: " + SimpleDateFormat("EEEE d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date()) +
-                    "\nInstalled apps: " + installedApps().take(2500) +
+                    "\nInstalled apps: " + installedApps().take(1500) +
                     "\nContacts access: " + (if (hasContacts()) "granted" else "not granted") +
                     "\n\n" + Store.context(ctx)
 
-                var reply = parse(Gemini.generate(ctx, system, contents, true))
-                if (stopped) { say("Stopped."); return@thread }
+                onStatus(if (files.isEmpty()) "Thinking…" else "Reading your file…")
+                var raw = streamVisible(system, contents)
+                if (stopped) return@thread
+                var parts = split(raw)
 
-                // Live information: fetch it, then ask Gemini again with the results.
-                val lookups = (0 until (reply.optJSONArray("actions")?.length() ?: 0))
-                    .mapNotNull { reply.optJSONArray("actions")?.optJSONObject(it) }
-                    .filter { it.optString("type") == "web_lookup" }
-                    .take(3)
+                // Live information: fetch it, then stream a second answer that uses the results.
+                val lookups = parts.second.filter { it.optString("type") == "web_lookup" }.take(3)
                 if (lookups.isNotEmpty()) {
-                    say("🌐 Looking that up…")
+                    onText("")
+                    onStatus("Looking it up live…")
                     val results = lookups.joinToString("\n\n") { Web.lookup(it.optString("kind", "news"), it.optString("query")) }
-                    contents.put(Gemini.turn("model", reply.toString()))
+                    if (stopped) return@thread
+                    contents.put(Gemini.turn("model", raw))
                     contents.put(Gemini.turn("user",
                         "LIVE RESULTS (fetched just now):\n$results\n\nNow answer my request using these results. " +
                         "Mention the sources (site names, and links for the most important ones). Do not use web_lookup again."))
-                    reply = parse(Gemini.generate(ctx, system, contents, true))
-                    if (stopped) { say("Stopped."); return@thread }
+                    onStatus("Writing…")
+                    raw = streamVisible(system, contents)
+                    if (stopped) return@thread
+                    parts = split(raw)
                 }
 
-                val message = reply.optString("message").trim()
-                if (message.isNotEmpty()) say(message)
+                val text = parts.first.trim()
+                val actions = parts.second.filter { it.optString("type") != "web_lookup" }
+                onText(if (text.isEmpty() && actions.isEmpty()) "Done ✅" else text)
 
-                val actions = JSONArray()
-                reply.optJSONArray("actions")?.let { all ->
-                    for (i in 0 until all.length()) all.optJSONObject(i)?.let { if (it.optString("type") != "web_lookup") actions.put(it) }
-                }
                 var openedScreen = false
-                for (i in 0 until actions.length()) {
-                    val a = actions.optJSONObject(i) ?: continue
+                for (a in actions) {
+                    if (stopped) break
                     val opensScreen = a.optString("type") !in NO_SCREEN
                     if (opensScreen && openedScreen) {
-                        say("(I can open one app at a time. Ask me again for the next step.)")
+                        onAction("One app at a time. Ask me again for the next step.")
                         break
                     }
                     val done = perform(a)
-                    say(done)
+                    onAction(done)
                     if (opensScreen && !done.startsWith("⚠")) openedScreen = true
                 }
-                if (message.isEmpty() && actions.length() == 0) say("Done.")
             } catch (e: Exception) {
-                say("⚠ ${e.message ?: "Something went wrong."}")
+                error = e.message ?: "Something went wrong."
             } finally {
-                onFinish()
+                onDone(error)
             }
         }
+    }
+
+    private fun streamVisible(system: String, contents: JSONArray): String =
+        Gemini.stream(ctx, system, contents, { stopped }) { acc -> onText(visible(acc)) }
+
+    /** The part of the reply to show while it streams: everything before the actions marker. */
+    private fun visible(acc: String): String {
+        var t = acc
+        val i = t.indexOf(MARKER)
+        if (i >= 0) t = t.substring(0, i)
+        else for (k in MARKER.length - 1 downTo 1) if (t.endsWith(MARKER.substring(0, k))) { t = t.dropLast(k); break }
+        return t.trimEnd()
+    }
+
+    /** Splits a finished reply into (text, actions). */
+    private fun split(raw: String): Pair<String, List<JSONObject>> {
+        var text = raw
+        var json = ""
+        val i = raw.indexOf(MARKER)
+        if (i >= 0) {
+            text = raw.substring(0, i); json = raw.substring(i + MARKER.length)
+        } else {
+            val m = Regex("\\[\\s*\\{\\s*\"type\"[\\s\\S]*\\]\\s*$").find(raw)
+            if (m != null) { text = raw.substring(0, m.range.first); json = m.value }
+        }
+        val list = ArrayList<JSONObject>()
+        val cleaned = json.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        if (cleaned.isNotEmpty()) try {
+            val s = cleaned.indexOf('['); val e = cleaned.lastIndexOf(']')
+            val arr = JSONArray(if (s >= 0 && e > s) cleaned.substring(s, e + 1) else cleaned)
+            for (k in 0 until arr.length()) arr.optJSONObject(k)?.let { list.add(it) }
+        } catch (ex: Exception) { }
+        return text.trim() to list
     }
 
     // ---------- Actions ----------
@@ -294,28 +328,22 @@ class Agent(
             .map { it.loadLabel(pm).toString() }.distinct().sorted().joinToString(", ")
     }
 
-    private fun parse(raw: String): JSONObject {
-        val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        return try {
-            val s = cleaned.indexOf('{'); val e = cleaned.lastIndexOf('}')
-            JSONObject(if (s >= 0 && e > s) cleaned.substring(s, e + 1) else cleaned)
-        } catch (ex: Exception) {
-            JSONObject().put("message", raw)
-        }
-    }
-
     companion object {
         const val SYSTEM = """You are Pocket Assistant, a friendly, practical personal assistant on the user's Android phone. Be clear and brief; use short lists when helpful.
 
-Always reply with ONE JSON object:
-{"message": "what you say to the user", "actions": [ ...zero or more actions... ]}
+HOW TO REPLY: write plain text for a phone screen (short paragraphs, "- " bullets, **bold** for key facts, an emoji or two; no tables).
+If you need to DO something, after your text add a new line with exactly <<ACTIONS>> followed by a JSON array of actions. Example:
+Done! Your alarm is set ⏰
+<<ACTIONS>>
+[{"type":"set_alarm","hour":7,"minute":0,"label":"Wake up"}]
+When you use web_lookup, write NOTHING before <<ACTIONS>>. Never mention the marker or JSON to the user.
 
 Actions you can use (only when the user wants something done):
 - {"type":"set_alarm","hour":7,"minute":30,"label":"Gym"}   (24-hour clock; set directly)
 - {"type":"set_timer","seconds":1500,"label":"Focus"}        (set directly)
 - {"type":"open_app","name":"YouTube"}
 - {"type":"open_url","url":"https://..."}
-- {"type":"web_lookup","kind":"news","query":"India cricket score"}   (fetches LIVE info for you to read: kind "news" = Google News headlines (also scores, prices in the news, events), "weather" = query is a city name, "wiki" = Wikipedia facts. Use it for anything current or that may have changed; leave "message" empty when you use it.)
+- {"type":"web_lookup","kind":"news","query":"India cricket score"}   (fetches LIVE info for you to read: kind "news" = Google News headlines (also scores, prices in the news, events), "weather" = query is a city name, "wiki" = Wikipedia facts. Use it for anything current or that may have changed.)
 - {"type":"web_search","query":"..."}   (opens Google in the browser for the user)
 - {"type":"maps","place":"...","navigate":false}
 - {"type":"dial","contact":"Mom"}  or  {"type":"dial","number":"+91..."}   (opens dialer; user taps call)
@@ -331,14 +359,15 @@ Actions you can use (only when the user wants something done):
 - {"type":"daily_briefing","on":true,"hour":7,"minute":30}   (a morning notification every day)
 
 Rules:
-- Format "message" for a phone screen: short paragraphs, "- " bullet lists, **bold** for key facts, a fitting emoji or two. No tables.
 - The user can attach photos, screenshots and PDFs, or share them from other apps. Read them carefully (bills, notes, chats, menus, documents) and answer about them.
 - You cannot read the screen, other apps, messages, emails or notifications, and you cannot tap buttons inside other apps. Suggest sharing a screenshot to you instead. If asked, say so plainly and offer what you can do instead.
 - Only one action that opens an app per reply (alarms and timers can be several).
-- If a needed detail is missing (a phone number, a time), ask in "message" with no actions.
+- If a needed detail is missing (a phone number, a time), just ask, with no actions.
 - Never ask for or handle passwords, OTPs, PINs or card numbers.
 - Do not invent phone numbers or email addresses. Use "contact" with the person's name when the user names someone.
 - Use the remembered facts naturally. Times are in the user's local time; use the "Now" time to work out dates like "tomorrow"."""
+
+        const val MARKER = "<<ACTIONS>>"
 
         val NO_SCREEN = setOf("set_alarm", "set_timer", "reminder", "cancel_reminder", "remember", "forget", "daily_briefing")
     }

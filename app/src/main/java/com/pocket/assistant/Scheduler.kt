@@ -47,6 +47,11 @@ object Store {
         return removed
     }
     fun clearMemory(ctx: Context) = put(ctx, "memory", JSONArray())
+    fun removeMemoryAt(ctx: Context, index: Int) {
+        val a = memory(ctx); val out = JSONArray()
+        for (i in 0 until a.length()) if (i != index) out.put(a.optString(i))
+        put(ctx, "memory", out)
+    }
 
     // Reminders: {id, at (millis), text}
     fun reminders(ctx: Context): JSONArray = arr(ctx, "reminders")
